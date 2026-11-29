@@ -20579,29 +20579,31 @@ mod stage7_dma_coverage {
         assert_eq!(bus.read32(DMA_BASE + 0x14, 0), 0x1111);
         assert_eq!(bus.read32(DMA_BASE + 0x28, 0), 0x1111);
         assert_eq!(bus.read32(DMA_BASE + 0x3C, 0), 0x1111);
-        // AL1_WRITE_ADDR_TRIG (0x18) reads WRITE_ADDR (but triggers on write).
+        // AL1_WRITE_ADDR (0x18) and AL2_WRITE_ADDR_TRIG (0x2C) read WRITE_ADDR.
         assert_eq!(bus.read32(DMA_BASE + 0x18, 0), 0x2222);
         assert_eq!(bus.read32(DMA_BASE + 0x2C, 0), 0x2222);
         assert_eq!(bus.read32(DMA_BASE + 0x34, 0), 0x2222);
-        // AL1_TRANS_COUNT (0x1C).
+        // AL1_TRANS_COUNT_TRIG (0x1C), AL2_TRANS_COUNT (0x24).
         assert_eq!(bus.read32(DMA_BASE + 0x1C, 0), 5);
         assert_eq!(bus.read32(DMA_BASE + 0x24, 0), 5);
         assert_eq!(bus.read32(DMA_BASE + 0x38, 0), 5);
     }
 
     #[test]
-    fn write_al2_trans_count_trig_triggers_transfer() {
+    fn write_al1_trans_count_trig_triggers_transfer() {
+        // datasheet / SDK: AL1_TRANS_COUNT_TRIG at 0x1C (dma_channel_set_trans_count(.., true))
         let mut bus = Bus::new();
         release_dma(&mut bus);
         bus.write32(DMA_BASE, 0x2000_0200, 0);
         bus.write32(DMA_BASE + 0x04, 0x2000_0300, 0);
-        bus.write32(DMA_BASE + 0x2C, 0x2000_0300, 0); // AL2_WRITE_ADDR
+        bus.write32(DMA_BASE + 0x18, 0x2000_0300, 0); // AL1_WRITE_ADDR (won't trigger)
         // EN=1, DATA_SIZE=2, INCR_READ=1, INCR_WRITE=1, TREQ=63.
         bus.write32(DMA_BASE + 0x30, 0x007E_0059, 0); // AL3_CTRL (won't trigger)
-        // AL2_TRANS_COUNT_TRIG (0x24) triggers.
-        bus.write32(DMA_BASE + 0x24, 1, 0);
+        bus.write32(DMA_BASE + 0x24, 1, 0);           // AL2_TRANS_COUNT (won't trigger)
+        assert_eq!(bus.read32(DMA_BASE + 0x0C, 0) & (1 << 26), 0, "no trigger before 0x1C");
+        bus.write32(DMA_BASE + 0x1C, 1, 0);           // AL1_TRANS_COUNT_TRIG
         let r = bus.read32(DMA_BASE + 0x0C, 0);
-        assert_ne!(r & (1 << 26), 0, "BUSY after AL2 trigger");
+        assert_ne!(r & (1 << 26), 0, "BUSY after AL1 trigger");
     }
 
     #[test]
@@ -20618,13 +20620,14 @@ mod stage7_dma_coverage {
     }
 
     #[test]
-    fn al1_write_addr_trig_triggers() {
+    fn al2_write_addr_trig_triggers() {
+        // datasheet / SDK: AL2_WRITE_ADDR_TRIG at 0x2C (dma_channel_set_write_addr(.., true))
         let mut bus = Bus::new();
         release_dma(&mut bus);
         bus.write32(DMA_BASE, 0x2000_0200, 0);
         bus.write32(DMA_BASE + 0x08, 1, 0);
         bus.write32(DMA_BASE + 0x10, 0x007E_0059, 0);
-        bus.write32(DMA_BASE + 0x18, 0x2000_0300, 0); // AL1_WRITE_ADDR_TRIG
+        bus.write32(DMA_BASE + 0x2C, 0x2000_0300, 0); // AL2_WRITE_ADDR_TRIG
         let r = bus.read32(DMA_BASE + 0x0C, 0);
         assert_ne!(r & (1 << 26), 0);
     }

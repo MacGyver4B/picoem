@@ -62,12 +62,16 @@ const CH_TRANS_COUNT: u32 = 0x08;
 const CH_CTRL_TRIG: u32 = 0x0C;
 const CH_AL1_CTRL: u32 = 0x10;
 const CH_AL1_READ_ADDR: u32 = 0x14;
-const CH_AL1_WRITE_ADDR_TRIG: u32 = 0x18;
-const CH_AL1_TRANS_COUNT: u32 = 0x1C;
+// Trigger aliases as in the RP2350 datasheet / SDK dma_channel_hw_t: AL1 triggers on
+// TRANS_COUNT (0x1C), AL2 on WRITE_ADDR (0x2C), AL3 on READ_ADDR (0x3C). These were
+// swapped (0x18 / 0x24 triggered), so dma_channel_set_trans_count(ch, n, true) and
+// dma_channel_set_write_addr(ch, a, true) never started a transfer.
+const CH_AL1_WRITE_ADDR: u32 = 0x18;
+const CH_AL1_TRANS_COUNT_TRIG: u32 = 0x1C;
 const CH_AL2_CTRL: u32 = 0x20;
-const CH_AL2_TRANS_COUNT_TRIG: u32 = 0x24;
+const CH_AL2_TRANS_COUNT: u32 = 0x24;
 const CH_AL2_READ_ADDR: u32 = 0x28;
-const CH_AL2_WRITE_ADDR: u32 = 0x2C;
+const CH_AL2_WRITE_ADDR_TRIG: u32 = 0x2C;
 const CH_AL3_CTRL: u32 = 0x30;
 const CH_AL3_WRITE_ADDR: u32 = 0x34;
 const CH_AL3_TRANS_COUNT: u32 = 0x38;
@@ -613,10 +617,10 @@ impl Dma {
             CH_READ_ADDR | CH_AL1_READ_ADDR | CH_AL2_READ_ADDR | CH_AL3_READ_ADDR_TRIG => {
                 ch.read_addr
             }
-            CH_WRITE_ADDR | CH_AL1_WRITE_ADDR_TRIG | CH_AL2_WRITE_ADDR | CH_AL3_WRITE_ADDR => {
+            CH_WRITE_ADDR | CH_AL1_WRITE_ADDR | CH_AL2_WRITE_ADDR_TRIG | CH_AL3_WRITE_ADDR => {
                 ch.write_addr
             }
-            CH_TRANS_COUNT | CH_AL1_TRANS_COUNT | CH_AL2_TRANS_COUNT_TRIG | CH_AL3_TRANS_COUNT => {
+            CH_TRANS_COUNT | CH_AL1_TRANS_COUNT_TRIG | CH_AL2_TRANS_COUNT | CH_AL3_TRANS_COUNT => {
                 ch.trans_count
             }
             CH_CTRL_TRIG | CH_AL1_CTRL | CH_AL2_CTRL | CH_AL3_CTRL => ctrl_image,
@@ -635,21 +639,21 @@ impl Dma {
                 self.channels[ch_idx].read_addr = new;
                 self.trigger_channel(ch_idx);
             }
-            CH_WRITE_ADDR | CH_AL2_WRITE_ADDR | CH_AL3_WRITE_ADDR => {
+            CH_WRITE_ADDR | CH_AL1_WRITE_ADDR | CH_AL3_WRITE_ADDR => {
                 let new = apply_alias(self.channels[ch_idx].write_addr, value, alias);
                 self.channels[ch_idx].write_addr = new;
             }
-            CH_AL1_WRITE_ADDR_TRIG => {
+            CH_AL2_WRITE_ADDR_TRIG => {
                 let new = apply_alias(self.channels[ch_idx].write_addr, value, alias);
                 self.channels[ch_idx].write_addr = new;
                 self.trigger_channel(ch_idx);
             }
-            CH_TRANS_COUNT | CH_AL1_TRANS_COUNT | CH_AL3_TRANS_COUNT => {
+            CH_TRANS_COUNT | CH_AL2_TRANS_COUNT | CH_AL3_TRANS_COUNT => {
                 let new = apply_alias(self.channels[ch_idx].trans_count, value, alias);
                 self.channels[ch_idx].trans_count = new;
                 self.channels[ch_idx].trans_count_reload = new;
             }
-            CH_AL2_TRANS_COUNT_TRIG => {
+            CH_AL1_TRANS_COUNT_TRIG => {
                 let new = apply_alias(self.channels[ch_idx].trans_count, value, alias);
                 self.channels[ch_idx].trans_count = new;
                 self.channels[ch_idx].trans_count_reload = new;
