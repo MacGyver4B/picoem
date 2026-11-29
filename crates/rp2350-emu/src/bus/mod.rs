@@ -1140,7 +1140,8 @@ impl Bus {
         // TICKS runs unconditionally — there is no RESETS bit for the
         // tick generator (it is bus-level plumbing). Advance all six
         // domains; consumers (TIMER0/TIMER1/RISCV-MTIME) drain edges.
-        self.ticks.advance_all(sys_clks);
+        let (sys_hz, ref_hz) = (self.clock_tree.sys_clk_hz, self.clock_tree.ref_clk_hz);
+        self.ticks.advance_from_sys(sys_clks, sys_hz, ref_hz);
 
         // MTIME (SIO §3.1.8) — drain RISCV TICKS edges and advance the
         // RISC-V platform timer. `Sio::tick_mtime_from_ticks` picks

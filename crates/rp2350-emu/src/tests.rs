@@ -3632,6 +3632,38 @@ fn fpu_vcvt_f32_u32() {
     assert_eq!(c.regs.s[0], 100.0);
 }
 
+// VCVT between float and fixed point; encodings from arm-none-eabi-as (cortex-m33)
+#[test]
+fn fpu_vcvt_fixed_point() {
+    let mut c = CortexM33::for_test(0);
+    // vcvt.f32.u32 s15, s15, #3 (gcc: (float)sum / 8, CBM2 Keyboard battery.c)
+    c.regs.s[15] = f32::from_bits(4000);
+    c.execute_one_wide(0xEEFB, 0x7AEE);
+    assert_eq!(c.regs.s[15], 500.0);
+    // vcvt.f32.s32 s3, s3, #1
+    c.regs.s[3] = f32::from_bits((-7i32) as u32);
+    c.execute_one_wide(0xEEFA, 0x1AEF);
+    assert_eq!(c.regs.s[3], -3.5);
+    // vcvt.f32.s16 s1, s1, #8: only the low 16 bits count
+    c.regs.s[1] = f32::from_bits(0x1234_FF80);
+    c.execute_one_wide(0xEEFA, 0x0A44);
+    assert_eq!(c.regs.s[1], -0.5);
+    // vcvt.s32.f32 s0, s0, #16
+    c.regs.s[0] = -1.5;
+    c.execute_one_wide(0xEEBE, 0x0AC8);
+    assert_eq!(c.regs.s[0].to_bits(), (-98304i32) as u32);
+    // saturation sets IOC
+    c.regs.fpscr = 0;
+    c.regs.s[0] = 70000.0;
+    c.execute_one_wide(0xEEBE, 0x0AC8);
+    assert_eq!(c.regs.s[0].to_bits(), 0x7FFF_FFFF);
+    assert_eq!(c.regs.fpscr & 1, 1);
+    // vcvt.u16.f32 s2, s2, #4: toward zero, zero-extended
+    c.regs.s[2] = 3.3;
+    c.execute_one_wide(0xEEBF, 0x1A46);
+    assert_eq!(c.regs.s[2].to_bits(), 52);
+}
+
 #[test]
 fn fpu_vcvt_s32_f32() {
     let mut c = CortexM33::for_test(0);
@@ -18143,26 +18175,28 @@ mod stage3_fpu_coverage {
 
     // ----- fpu_unary fixed-point stubs (lines 918-980) -------------------
 
+    // Fixed-point VCVT is implemented (fpu_vcvt_fixed, see fpu_vcvt_fixed_point):
+    // these encodings execute instead of faulting.
     #[test]
-    fn vcvt_fixed_point_opcodes_fault() {
-        // opc3=0b1010 t=0 → VCVT.F32.FX.U16 stub → UsageFault.
+    fn vcvt_fixed_point_opcodes_execute() {
+        // opc3=0b1010, sx=0: VCVT.F32.S16 Sd, Sd, #16 (imm4:i = 0)
         let mut c = CortexM33::for_test(0);
-        // Build an instruction: opcode bits for unary w/ opc3=0b1010, t=0.
         let hw0: u16 = 0xEE00 | (1 << 7) | (0b11 << 4) | 0b1010;
-        let hw1: u16 = 0x0A00 | (1 << 6); // t-bit encoding — t=0 at hw1[7]
+        let hw1: u16 = 0x0A00 | (1 << 6);
         let cy = c.execute_one_wide(hw0, hw1);
-        assert_eq!(cy, 0);
-        assert!(c.has_pending_fault());
+        assert_eq!(cy, 1);
+        assert!(!c.has_pending_fault());
     }
 
     #[test]
-    fn vcvt_fixed_point_opcodes_t1_fault() {
+    fn vcvt_fixed_point_opcodes_t1_execute() {
+        // sx=1: VCVT.F32.S32 Sd, Sd, #32
         let mut c = CortexM33::for_test(0);
         let hw0: u16 = 0xEE00 | (1 << 7) | (0b11 << 4) | 0b1010;
-        let hw1: u16 = 0x0A00 | (1 << 7) | (1 << 6); // t=1
+        let hw1: u16 = 0x0A00 | (1 << 7) | (1 << 6);
         let cy = c.execute_one_wide(hw0, hw1);
-        assert_eq!(cy, 0);
-        assert!(c.has_pending_fault());
+        assert_eq!(cy, 1);
+        assert!(!c.has_pending_fault());
     }
 
     // ----- VMRS to non-APSR (Rt != 15) already covered by vmrs_to_register

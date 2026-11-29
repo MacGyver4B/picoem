@@ -288,16 +288,23 @@ fn emulator_reset_restores_post_bootrom_ticks_cycles() {
 // tick_peripherals — TICKS divides, TIMER0/1 advance, IRQ dispatch
 // ----------------------------------------------------------------------------
 
+/// TICKS run on clk_ref (datasheet §8.5): sys clocks that make `ref_clks` clk_ref
+/// clocks at the bus's current clock tree.
+fn ref_to_sys(bus: &Bus, ref_clks: u32) -> u32 {
+    let (s, r) = (bus.clock_tree.sys_clk_hz as u64, bus.clock_tree.ref_clk_hz as u64);
+    ((ref_clks as u64 * s + r - 1) / r) as u32
+}
+
 #[test]
 fn tick_peripherals_advances_timer0_after_ticks_enable() {
     let mut bus = Bus::new();
     let ticks_ctrl_t0 = TICKS_BASE + DOMAIN_TIMER0 as u32 * DOMAIN_STRIDE;
     bus.write32(ticks_ctrl_t0, CTRL_ENABLE, 0);
-    bus.tick_peripherals(120);
+    bus.tick_peripherals(ref_to_sys(&bus, 120));
     assert_eq!(
         bus.read32(TIMER0_BASE + TIMERAWL_OFFSET, 0),
         10,
-        "120 sys_clks / 12 = 10 µs on TIMER0"
+        "120 clk_ref / 12 = 10 µs on TIMER0"
     );
 }
 
@@ -323,7 +330,7 @@ fn tick_peripherals_alarm_match_raises_irq_via_assert_shared() {
     bus.write32(ticks_ctrl_t0, CTRL_ENABLE, 0);
     bus.write32(TIMER0_BASE + INTE_OFFSET, 0x1, 0);
     bus.write32(TIMER0_BASE + ALARM0_OFFSET, 5, 0);
-    bus.tick_peripherals(60);
+    bus.tick_peripherals(ref_to_sys(&bus, 60));
     let irq = crate::irq::IRQ_TIMER0_IRQ_0;
     assert_ne!(
         bus.atomics.irq_pending_load(0) & (1u64 << irq),
@@ -346,7 +353,7 @@ fn tick_peripherals_timer1_fires_on_its_own_irq_base() {
     bus.write32(ticks_ctrl_t1, CTRL_ENABLE, 0);
     bus.write32(TIMER1_BASE + INTE_OFFSET, 0x1, 0);
     bus.write32(TIMER1_BASE + ALARM0_OFFSET, 3, 0);
-    bus.tick_peripherals(36);
+    bus.tick_peripherals(ref_to_sys(&bus, 36));
     let irq1 = crate::irq::IRQ_TIMER1_IRQ_0;
     assert_ne!(bus.atomics.irq_pending_load(0) & (1u64 << irq1), 0);
     let irq0 = crate::irq::IRQ_TIMER0_IRQ_0;
@@ -363,23 +370,23 @@ fn emulator_step_calls_tick_peripherals_each_iteration() {
     }
     let ticks_ctrl_t0 = TICKS_BASE + DOMAIN_TIMER0 as u32 * DOMAIN_STRIDE;
     emu.bus.write32(ticks_ctrl_t0, CTRL_ENABLE, 0);
-    // step_quantum default = 64 sys_clks. At CYCLES=12:
-    //   step 1: acc=0,  +64 → 64, 64/12 = 5 edges rem 4 → TIMER0 = 5
-    //   step 2: acc=4,  +64 → 68, 68/12 = 5 edges rem 8 → TIMER0 = 10
-    //   step 3: acc=8,  +64 → 72, 72/12 = 6 edges rem 0 → TIMER0 = 16
+    // step_quantum default = 64 sys_clks; TICKS count clk_ref (sys clocks
+    // converted with a carried remainder), CYCLES=12.
+    let (sh, rh) = (emu.bus.clock_tree.sys_clk_hz as u64, emu.bus.clock_tree.ref_clk_hz as u64);
+    let edges = |steps: u64| (steps * 64 * rh / sh / 12) as u32;
     emu.step().unwrap();
     assert_eq!(
         emu.bus.read32(TIMER0_BASE + TIMERAWL_OFFSET, 0),
-        5,
-        "1 step × 64 sys_clks / 12 = 5 edges on TIMER0"
+        edges(1),
+        "1 step × 64 sys_clks in clk_ref / 12"
     );
-    emu.step().unwrap();
-    emu.step().unwrap();
+    for _ in 0..99 { emu.step().unwrap(); }
     assert_eq!(
         emu.bus.read32(TIMER0_BASE + TIMERAWL_OFFSET, 0),
-        16,
-        "3 steps × 64 sys_clks / 12 = 16 edges (carrying remainders)"
+        edges(100),
+        "100 steps: remainders carried, no tick lost"
     );
+    assert!(edges(100) > 0);
 }
 
 // ----------------------------------------------------------------------------
@@ -406,8 +413,8 @@ fn ticks_cycles_change_preserves_timer_alarms() {
         "TICKS rate change must NOT disarm TIMER0 alarms (R1)"
     );
     // The alarm fires after enough ticks accumulate at the new cadence.
-    // At CYCLES=24, 100 µs needs 2400 sys_clks.
-    bus.tick_peripherals(3000);
+    // At CYCLES=24, 100 µs needs 2400 clk_ref clocks.
+    bus.tick_peripherals(ref_to_sys(&bus, 3000));
     assert_eq!(
         bus.read32(TIMER0_BASE + ARMED_OFFSET, 0) & 1,
         0,

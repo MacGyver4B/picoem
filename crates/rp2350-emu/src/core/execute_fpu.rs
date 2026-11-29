@@ -953,25 +953,9 @@ impl CortexM33 {
                 self.regs.s[sd] = bits as f32;
                 1
             }
-            (0b1010, 0) => {
-                // VCVT.F32.FX.U16 — fixed-point, stub
-                self.pending_fault = Some(super::Fault::UsageFault);
-                0
-            }
-            (0b1010, 1) => {
-                // VCVT.F32.FX.S16 — fixed-point, stub
-                self.pending_fault = Some(super::Fault::UsageFault);
-                0
-            }
-            (0b1011, 0) => {
-                // VCVT.F32.FX.U32 — fixed-point, stub
-                self.pending_fault = Some(super::Fault::UsageFault);
-                0
-            }
-            (0b1011, 1) => {
-                // VCVT.F32.FX.S32 — fixed-point, stub
-                self.pending_fault = Some(super::Fault::UsageFault);
-                0
+            (0b1010, _) | (0b1011, _) => {
+                // VCVT.F32.{S,U}{16,32} Sd, Sd, #fbits — fixed-point → float
+                self.fpu_vcvt_fixed(hw0, hw1, sd, false)
             }
             (0b1100, 0) => {
                 // VCVTR.U32.F32 Sd, Sm — float → unsigned int (round per FPSCR)
@@ -999,31 +983,69 @@ impl CortexM33 {
                 self.regs.s[sd] = f32::from_bits(result as u32);
                 1
             }
-            (0b1110, 0) => {
-                // VCVT.FX.U16.F32 — fixed-point, stub
-                self.pending_fault = Some(super::Fault::UsageFault);
-                0
-            }
-            (0b1110, 1) => {
-                // VCVT.FX.S16.F32 — fixed-point, stub
-                self.pending_fault = Some(super::Fault::UsageFault);
-                0
-            }
-            (0b1111, 0) => {
-                // VCVT.FX.U32.F32 — fixed-point, stub
-                self.pending_fault = Some(super::Fault::UsageFault);
-                0
-            }
-            (0b1111, 1) => {
-                // VCVT.FX.S32.F32 — fixed-point, stub
-                self.pending_fault = Some(super::Fault::UsageFault);
-                0
+            (0b1110, _) | (0b1111, _) => {
+                // VCVT.{S,U}{16,32}.F32 Sd, Sd, #fbits — float → fixed-point (toward zero)
+                self.fpu_vcvt_fixed(hw0, hw1, sd, true)
             }
             _ => {
                 self.pending_fault = Some(super::Fault::UsageFault);
                 0
             }
         }
+    }
+
+    /// VCVT between single precision and fixed point (ARMv8-M ARM, "VCVT (between
+    /// floating-point and fixed-point)", encoding T1). Source and destination are
+    /// both Sd. opc3 = 1:op:1:U (op 1 = to fixed, U 1 = unsigned), sx = hw1[7]
+    /// (0 = 16-bit, 1 = 32-bit), fbits = size - imm4:i with i = hw1[5],
+    /// imm4 = hw1[3:0]. To fixed: round toward zero, saturate (IOC on saturation or
+    /// NaN); a 16-bit result is sign/zero-extended into Sd. To float: round to nearest.
+    fn fpu_vcvt_fixed(&mut self, hw0: u16, hw1: u16, sd: usize, to_fixed: bool) -> u32 {
+        let unsigned = hw0 & 1 == 1;
+        let size: u32 = if (hw1 >> 7) & 1 == 1 { 32 } else { 16 };
+        let imm = (((hw1 & 0xF) as u32) << 1) | (((hw1 >> 5) & 1) as u32);
+        if imm > size {
+            self.pending_fault = Some(super::Fault::UsageFault);   // UNPREDICTABLE
+            return 0;
+        }
+        let fbits = size - imm;
+        let scale = (fbits as f64).exp2();
+        if to_fixed {
+            let v = self.regs.s[sd] as f64 * scale;
+            let (lo, hi): (f64, f64) = match (unsigned, size) {
+                (true, 16) => (0.0, 65535.0),
+                (false, 16) => (-32768.0, 32767.0),
+                (true, _) => (0.0, 4294967295.0),
+                (false, _) => (-2147483648.0, 2147483647.0),
+            };
+            let t = v.trunc();
+            let r = if v.is_nan() {
+                self.regs.fpscr |= 1;          // IOC
+                0.0
+            } else if t < lo || t > hi {
+                self.regs.fpscr |= 1;          // IOC
+                t.clamp(lo, hi)
+            } else {
+                if t != v { self.regs.fpscr |= 1 << 4; }   // IXC
+                t
+            };
+            let bits: u32 = match (unsigned, size) {
+                (true, _) => r as u64 as u32,
+                (false, 16) => r as i64 as i16 as i32 as u32,
+                (false, _) => r as i64 as i32 as u32,
+            };
+            self.regs.s[sd] = f32::from_bits(bits);
+        } else {
+            let bits = self.regs.s[sd].to_bits();
+            let x: f64 = match (unsigned, size) {
+                (true, 16) => (bits & 0xFFFF) as f64,
+                (false, 16) => (bits as u16 as i16) as f64,
+                (true, _) => bits as f64,
+                (false, _) => (bits as i32) as f64,
+            };
+            self.regs.s[sd] = (x / scale) as f32;
+        }
+        1
     }
 
     /// VCMP helper: compare Sd against a value, set FPSCR N,Z,C,V.

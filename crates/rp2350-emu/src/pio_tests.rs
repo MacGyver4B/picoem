@@ -990,3 +990,38 @@ fn pio_narrow_writes_to_sm_instr_dont_force_execute() {
         "last_insn must be unchanged (no force-execute happened)"
     );
 }
+
+/// CBM2 Keyboard idle watch (pico-cbm-keyboards firmware/kbscan.pio): all columns
+/// low, rows (IN pins, pulled high) compared against "none low". With every row
+/// high the loop must not wake (no word in the RX FIFO).
+#[test]
+fn kbscan_watch_loop_rows_high_no_wake() {
+    let mut emu = pio_test_emulator();
+    let prog: [u16; 11] = [
+        0x80a0, //  0: pull block
+        0x7f80, //  1: out pindirs, 32 [31]
+        0xa043, //  2: mov y, null
+        0xa0cb, //  3: mov isr, ~null
+        0x4706, //  4: in pins, 6 [7]
+        0xa02e, //  5: mov x, ~isr
+        0x00a8, //  6: jmp x!=y, 8
+        0x0003, //  7: jmp 3
+        0xa0c3, //  8: mov isr, null
+        0x8000, //  9: push noblock
+        0x000a, // 10: jmp 10
+    ];
+    pio_load_program(&mut emu, &prog);
+    // OUT_BASE 6, OUT_COUNT 16, IN_BASE 0
+    pio_write(&mut emu, 0x0DC, (16u32 << 20) | 6);
+    // AUTOPUSH, IN and OUT shift right, thresholds 32
+    pio_write(&mut emu, 0x0D0, (1 << 16) | (1 << 18) | (1 << 19));
+    emu.bus.gpio_external_in.store(0x3f, Ordering::Relaxed);
+    emu.bus.gpio_external_mask = 0x3f;
+    pio_write(&mut emu, 0x010, 0xFFFF);     // TXF0: all 16 columns
+    pio_write(&mut emu, 0x000, 0x1);
+    for _ in 0..2000 { emu.step().unwrap(); }
+    let flevel = emu.bus.read32(PIO0_BASE + 0x00C, 0);
+    let pc = emu.bus.read32(PIO0_BASE + 0x0D4, 0);
+    assert_eq!((flevel >> 4) & 0xF, 0, "woken with all rows high (pc {pc}, flevel {flevel:08x})");
+    assert!((3..=7).contains(&pc), "pc {pc}");
+}

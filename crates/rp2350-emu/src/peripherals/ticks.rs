@@ -144,6 +144,8 @@ impl Domain {
 /// TICKS register storage — six independent domains.
 pub struct TicksRegs {
     pub domains: [Domain; DOMAIN_COUNT],
+    /// sys_clk * clk_ref remainder for `advance_from_sys`
+    pub ref_frac: u64,
 }
 
 impl TicksRegs {
@@ -153,6 +155,7 @@ impl TicksRegs {
     pub fn new_hardware_reset() -> Self {
         Self {
             domains: [Domain::default(); DOMAIN_COUNT],
+            ref_frac: 0,
         }
     }
 
@@ -175,7 +178,25 @@ impl TicksRegs {
         *self = Self::post_bootrom();
     }
 
-    /// Advance every enabled domain by `cycles` sys_clk ticks. Per
+    /// Advance by `sys_clks` system clocks: the tick generators run on clk_ref
+    /// (datasheet §8.5, "TICKS ... driven from clk_ref"; the SDK programs
+    /// CYCLES = clk_ref MHz, e.g. 12), so the sys clocks are converted to clk_ref
+    /// clocks with a carried remainder. Counting sys clocks made the 1 us tick
+    /// clk_sys / clk_ref times too fast (12.5x at 150 MHz / 12 MHz).
+    pub fn advance_from_sys(&mut self, sys_clks: u32, sys_hz: u32, ref_hz: u32) {
+        if sys_hz == 0 || ref_hz == 0 || sys_hz == ref_hz {
+            self.advance_all(sys_clks);
+            return;
+        }
+        let total = self.ref_frac + sys_clks as u64 * ref_hz as u64;
+        let ref_clks = total / sys_hz as u64;
+        self.ref_frac = total % sys_hz as u64;
+        if ref_clks > 0 {
+            self.advance_all(ref_clks.min(u32::MAX as u64) as u32);
+        }
+    }
+
+    /// Advance every enabled domain by `cycles` clk_ref ticks. Per
     /// HLD V5 §5.5 the tick runs every cycle unconditionally (no
     /// fast-path gate in V5).
     pub fn advance_all(&mut self, cycles: u32) {

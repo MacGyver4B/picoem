@@ -999,8 +999,18 @@ impl StateMachine {
                 // PC — set directly
                 self.pc = (val & 0x1F) as u8;
             }
-            6 => self.isr = val,
-            7 => self.osr = val,
+            6 => {
+                // Datasheet (RP2040 §3.4.8 / RP2350 §11.4.8): "Input shift
+                // counter is reset to 0 by this operation, i.e. empty".
+                self.isr = val;
+                self.isr_count = 0;
+            }
+            7 => {
+                // "Output shift counter is reset to 0 by this operation,
+                // i.e. full".
+                self.osr = val;
+                self.osr_count = 0;
+            }
             _ => {}
         }
         pc_set

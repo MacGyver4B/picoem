@@ -1111,7 +1111,7 @@ fn tick_peripherals(shared: &SharedState, cycles: u32) {
     // Steps 1–3 under a single timers-lock acquire (HLD V7 §3.1).
     {
         let mut timers = shared.peripherals.timers.lock().unwrap();
-        timers.ticks.advance_all(cycles);
+        timers.ticks.advance_from_sys(cycles, tree.sys_clk_hz, tree.ref_clk_hz);
 
         if !held(RESET_TIMER0) {
             let edges = timers.ticks.take_timer0_edges();
