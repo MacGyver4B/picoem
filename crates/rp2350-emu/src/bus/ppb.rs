@@ -705,6 +705,12 @@ impl Ppb {
     /// True iff any bit in `pending` is enabled in NVIC_ISER. Uses
     /// `Acquire` ordering so cross-core IRQ signalling sees the enable
     /// mask written by the peer. Phase 0b.3.
+    /// NVIC ISPR as one 64-bit mask (external IRQs 0..63).
+    pub fn nvic_pending_mask(&self) -> u64 {
+        self.nvic_ispr[0].load(Ordering::Acquire) as u64
+            | (self.nvic_ispr[1].load(Ordering::Acquire) as u64) << 32
+    }
+
     pub fn any_pending_enabled(&self, pending: u64) -> bool {
         let iser = self.nvic_iser[0].load(Ordering::Acquire) as u64
             | (self.nvic_iser[1].load(Ordering::Acquire) as u64) << 32;

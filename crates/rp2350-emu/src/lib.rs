@@ -1166,8 +1166,12 @@ impl Emulator {
                     // WFI wake: enabled pending IRQ clears WFI sleep.
                     // The peek is non-consuming; the next step() will
                     // merge via `take_irq_pending`.
+                    // Also an IRQ already merged into NVIC ISPR (software / harness
+                    // pend, or a line merged before the WFI) wakes the core: WFI
+                    // wakes on any enabled pending interrupt, PRIMASK included
+                    // (ARMv8-M B1.5.19).
                     if self.bus.atomics.is_halted(i) {
-                        let pending = self.bus.atomics.irq_pending_load(i);
+                        let pending = self.bus.atomics.irq_pending_load(i) | arm[i].ppb.nvic_pending_mask();
                         if pending != 0 && arm[i].ppb.any_pending_enabled(pending) {
                             self.bus.atomics.clear_halted(i);
                         }
@@ -2364,6 +2368,23 @@ mod stage5_lib_residue {
         // wake_checks evaluated the predicate. Whether it cleared the
         // halt flag depends on PPB enable plumbing details we don't want
         // to over-assert here; line coverage of 1153/1155 is the goal.
+    }
+
+    /// WFI wakes on an enabled interrupt that is already pending in NVIC
+    /// ISPR (merged earlier, or pended by software / a harness), even
+    /// with PRIMASK set and nothing in `irq_pending`.
+    #[test]
+    fn wake_checks_arm_wakes_on_ispr_pending() {
+        let mut emu = Emulator::new(Config::default());
+        emu.core_mut(0).ppb.nvic_iser[0].store(1 << 21, std::sync::atomic::Ordering::Relaxed);
+        emu.core_mut(0).regs.primask = 1;
+        emu.bus.atomics.set_halted(0);
+        emu.bus.atomics.set_halted(1);
+        emu.wake_checks();
+        assert!(emu.bus.atomics.is_halted(0), "nothing pending: stays asleep");
+        emu.core_mut(0).ppb.nvic_ispr[0].store(1 << 21, std::sync::atomic::Ordering::Relaxed);
+        emu.wake_checks();
+        assert!(!emu.bus.atomics.is_halted(0), "ISPR pending + enabled wakes WFI");
     }
 
     // ------------------- wake_checks: RiscV WFI (line 1168) -------------------
