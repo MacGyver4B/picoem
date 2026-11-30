@@ -151,6 +151,9 @@ pub struct UartRegs {
     dmacr: u32,
     // -- FIFOs --------------------------------------------------------
     tx_fifo: VecDeque<u8>,
+    /// Harness-only: bytes that left the transmitter (at the baud rate), drained by
+    /// `Emulator::drain_uart_tx_log`. Capped so an undrained log cannot grow forever.
+    pub tx_log: Vec<u8>,
     rx_fifo: VecDeque<u8>,
     /// Accumulated sysclk cycles since the last byte was popped from
     /// the TX FIFO. When `>= sysclks_per_byte`, one byte drains.
@@ -182,6 +185,7 @@ impl UartRegs {
             ris: 0,
             dmacr: 0,
             tx_fifo: VecDeque::with_capacity(UART_FIFO_DEPTH),
+            tx_log: Vec::new(),
             rx_fifo: VecDeque::with_capacity(UART_FIFO_DEPTH),
             tx_cycle_accum: 0,
             nvic_irq,
@@ -503,6 +507,9 @@ impl UartRegs {
         while self.tx_cycle_accum >= sysclks_per_byte && !self.tx_fifo.is_empty() {
             self.tx_cycle_accum -= sysclks_per_byte;
             let byte = self.tx_fifo.pop_front().unwrap();
+            if self.tx_log.len() < TX_LOG_CAP {
+                self.tx_log.push(byte);
+            }
             if loopback && self.rx_fifo.len() < rx_cap {
                 self.rx_fifo.push_back(byte);
             }
@@ -511,6 +518,9 @@ impl UartRegs {
         self.route_irq(irqs);
     }
 }
+
+/// Cap of `UartRegs::tx_log` (bytes).
+const TX_LOG_CAP: usize = 1 << 20;
 
 impl Default for UartRegs {
     fn default() -> Self {

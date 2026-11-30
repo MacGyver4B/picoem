@@ -246,7 +246,7 @@ impl AdcRegs {
     ///
     /// Returns a raw 12-bit result (bits [11:0] only). The caller is
     /// responsible for packing this into the hardware FIFO format
-    /// `ERR[15]:AINSEL[14:12]:RESULT[11:0]`.
+    /// `ERR[15]:VAL[11:0]`.
     #[inline]
     fn make_sample(&self, channel: u32) -> u16 {
         if let Some(Some(raw)) = self.inputs.get(channel as usize) {
@@ -257,11 +257,13 @@ impl AdcRegs {
     }
 
     /// Pack a raw 12-bit sample into the hardware FIFO word format:
-    /// `ERR[15]:AINSEL[14:12]:RESULT[11:0]` (datasheet §12.4.5 FIFO
-    /// register). ERR is always 0 (no error modelling).
+    /// `ERR[15]:VAL[11:0]`, bits 14:12 reserved (0) - SDK `ADC_FIFO_ERR_BITS` 0x8000,
+    /// `ADC_FIFO_VAL_BITS` 0xfff. The channel is not in the FIFO word: firmware that
+    /// sums raw FIFO reads (e.g. `adc_fifo_get_blocking`) would otherwise see
+    /// channel * 4096 added to every sample. ERR is always 0 (no error modelling).
     #[inline]
-    fn hw_fifo_word(channel: u32, raw_sample: u16) -> u16 {
-        ((channel as u16 & 0x7) << 12) | (raw_sample & 0xFFF)
+    fn hw_fifo_word(_channel: u32, raw_sample: u16) -> u16 {
+        raw_sample & 0xFFF
     }
 
     /// Fire a single completed conversion.
@@ -547,6 +549,13 @@ mod tests {
         a.write32(CS, CS_EN | (7 << CS_AINSEL_SHIFT) | CS_START_ONCE, 0, &mut irqs);
         a.tick(300, &default_tree(), &mut irqs);
         assert_eq!((a.read32(RESULT) >> 8) & 0xF, 7);
+    }
+
+    #[test]
+    fn fifo_word_has_no_channel_bits() {
+        // FIFO = ERR[15]:VAL[11:0], bits 14:12 reserved (SDK ADC_FIFO_*_BITS)
+        assert_eq!(AdcRegs::hw_fifo_word(3, 0x123), 0x123);
+        assert_eq!(AdcRegs::hw_fifo_word(7, 0xFFF), 0xFFF);
     }
 
     #[test]

@@ -1319,6 +1319,12 @@ impl Emulator {
 
     /// Direct memory read (bypasses bus timing). Debug-only: asserts
     /// the emulator has not been promoted into Threaded mode.
+    /// Harness-only: drain every byte UART `idx` (0 or 1) has shifted out since the
+    /// previous call (serial model). Same idea as rp2040-emu's `drain_uart0_tx_log`.
+    pub fn drain_uart_tx_log(&mut self, idx: usize) -> Vec<u8> {
+        std::mem::take(&mut self.bus.uart[idx & 1].tx_log)
+    }
+
     pub fn peek(&self, addr: u32) -> u32 {
         self.assert_not_placeholder();
         if Bus::is_boot_ram(addr) {

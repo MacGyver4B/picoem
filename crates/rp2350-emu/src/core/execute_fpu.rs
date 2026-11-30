@@ -565,8 +565,21 @@ impl CortexM33 {
     pub(crate) fn fpu_execute<B: CoreBus>(&mut self, hw0: u16, hw1: u16, bus: &mut B) -> u32 {
         let coproc = ((hw1 >> 8) & 0xF) as u8;
         if coproc == 11 {
-            // Double-precision not present on RP2350
-            return self.thumb32_undefined(hw0, hw1, bus);
+            // No double-precision arithmetic on the RP2350 (FPv5-SP), but the 64-bit
+            // load/store and core-register transfers exist on every Armv8-M FPU
+            // (VLDR/VSTR/VLDM/VSTM/VPUSH/VPOP .64, VMOV Dm <-> Rt, Rt2): the D
+            // registers are the S register pairs. GCC uses them as a 64-bit memcpy.
+            if (hw0 >> 8) & 0xF == 0xE {
+                return self.thumb32_undefined(hw0, hw1, bus);
+            }
+            if self.ppb.fpccr & crate::bus::ppb::FPCCR_LSPACT != 0 {
+                match self.flush_lazy_fp_context(bus) {
+                    Ok(()) => self.ppb.fpccr &= !crate::bus::ppb::FPCCR_LSPACT,
+                    Err(()) => return 0,
+                }
+            }
+            self.regs.control |= crate::core::exceptions::CONTROL_FPCA;
+            return self.fpu_load_store_64(hw0, hw1, bus);
         }
 
         // Phase 7 Stage B: lazy FP context flush. If a prior exception
@@ -1228,6 +1241,85 @@ impl CortexM33 {
             } else {
                 count as u32 // store: N cycles
             }
+        }
+    }
+
+    /// Coprocessor 11 load/store space: D-register (S pair) transfers.
+    ///   VMOV Dm, Rt, Rt2 / VMOV Rt, Rt2, Dm: hw0 = 1110_1100_010L_Rt2,
+    ///     hw1 = Rt_1011_00M1_Vm, m = M:Vm
+    ///   VLDR/VSTR.64: P=1 W=0, d = D:Vd, address = Rn +/- imm8*4 (Rn=PC aligned)
+    ///   VLDM/VSTM.64 (VPUSH/VPOP): imm8 = 2 * number of D registers (odd imm8 =
+    ///     FLDMX/FSTMX, same transfer)
+    fn fpu_load_store_64<B: CoreBus>(&mut self, hw0: u16, hw1: u16, bus: &mut B) -> u32 {
+        let p = (hw0 >> 8) & 1;
+        let u = (hw0 >> 7) & 1;
+        let dbit = ((hw0 >> 6) & 1) as usize;
+        let w = (hw0 >> 5) & 1;
+        let l = (hw0 >> 4) & 1;
+        let rn = (hw0 & 0xF) as usize;
+        let d = (dbit << 4) | ((hw1 >> 12) & 0xF) as usize;
+        let imm8 = (hw1 & 0xFF) as u32;
+
+        if hw0 & 0x01E0 == 0x0040 {
+            // VMOV between Dm and two core registers
+            let rt2 = rn;
+            let rt = ((hw1 >> 12) & 0xF) as usize;
+            let m = ((((hw1 >> 5) & 1) << 4) | (hw1 & 0xF)) as usize;
+            if m >= 16 || rt == 15 || rt2 == 15 || rt == 13 || rt2 == 13 || (l != 0 && rt == rt2) {
+                return self.thumb32_undefined(hw0, hw1, bus);
+            }
+            if l != 0 {
+                self.regs.r[rt] = self.regs.s[2 * m].to_bits();
+                self.regs.r[rt2] = self.regs.s[2 * m + 1].to_bits();
+            } else {
+                self.regs.s[2 * m] = f32::from_bits(self.regs.r[rt]);
+                self.regs.s[2 * m + 1] = f32::from_bits(self.regs.r[rt2]);
+            }
+            return 1;
+        }
+        if d >= 16 {
+            return self.thumb32_undefined(hw0, hw1, bus);
+        }
+
+        if p == 1 && w == 0 {
+            // VLDR / VSTR .64
+            let offset = imm8 << 2;
+            let base = if rn == 15 { self.read_pc() & !0x3 } else { self.regs.r[rn] };
+            let addr = if u != 0 { base.wrapping_add(offset) } else { base.wrapping_sub(offset) };
+            if l != 0 {
+                let lo = self.bus_read32(addr, bus);
+                let hi = self.bus_read32(addr.wrapping_add(4), bus);
+                self.regs.s[2 * d] = f32::from_bits(lo);
+                self.regs.s[2 * d + 1] = f32::from_bits(hi);
+                3
+            } else {
+                self.bus_write32(addr, self.regs.s[2 * d].to_bits(), bus);
+                self.bus_write32(addr.wrapping_add(4), self.regs.s[2 * d + 1].to_bits(), bus);
+                2
+            }
+        } else {
+            // VLDM / VSTM / VPUSH / VPOP .64
+            let words = (imm8 & !1) as usize;            // FLDMX/FSTMX: odd imm8
+            let regs = words / 2;
+            if regs == 0 || d + regs > 16 {
+                return self.thumb32_undefined(hw0, hw1, bus);
+            }
+            let base = self.regs.r[rn];
+            let bytes = (imm8 as u32) << 2;
+            let mut addr = if u != 0 { base } else { base.wrapping_sub(bytes) };
+            for i in 0..words {
+                let s = 2 * d + i;
+                if l != 0 {
+                    self.regs.s[s] = f32::from_bits(self.bus_read32(addr, bus));
+                } else {
+                    self.bus_write32(addr, self.regs.s[s].to_bits(), bus);
+                }
+                addr = addr.wrapping_add(4);
+            }
+            if w != 0 {
+                self.regs.r[rn] = if u != 0 { base.wrapping_add(bytes) } else { base.wrapping_sub(bytes) };
+            }
+            if l != 0 { 1 + words as u32 } else { words as u32 }
         }
     }
 

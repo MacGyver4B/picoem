@@ -3746,6 +3746,48 @@ fn fpu_vldr_vstr() {
     assert_eq!(cy, 2);
 }
 
+// 64-bit transfers on the single-precision FPU (coprocessor 11 load/store space);
+// encodings from arm-none-eabi-as (cortex-m33, fpv5-sp-d16)
+#[test]
+fn fpu_d_register_transfers() {
+    let (mut c, mut bus) = core_and_bus();
+    let a = 0x2000_0200u32;
+    bus.write32(a + 8, 0x1111_1111, 0);
+    bus.write32(a + 12, 0x2222_2222, 0);
+    c.set_reg(3, a);
+    c.execute_one_wide_with_bus(0xED93, 0x6B02, &mut bus);      // vldr d6, [r3, #8]
+    assert_eq!(c.regs.s[12].to_bits(), 0x1111_1111);
+    assert_eq!(c.regs.s[13].to_bits(), 0x2222_2222);
+    c.set_reg(2, a + 32);
+    c.execute_one_wide_with_bus(0xED02, 0x6B04, &mut bus);      // vstr d6, [r2, #-16]
+    assert_eq!(bus.read32(a + 16, 0), 0x1111_1111);
+    assert_eq!(bus.read32(a + 20, 0), 0x2222_2222);
+    c.set_reg(0, 0xAAAA_0001);
+    c.set_reg(1, 0xBBBB_0002);
+    c.execute_one_wide_with_bus(0xEC41, 0x0B13, &mut bus);      // vmov d3, r0, r1
+    assert_eq!(c.regs.s[6].to_bits(), 0xAAAA_0001);
+    assert_eq!(c.regs.s[7].to_bits(), 0xBBBB_0002);
+    c.execute_one_wide_with_bus(0xEC55, 0x4B13, &mut bus);      // vmov r4, r5, d3
+    assert_eq!(c.regs.r[4], 0xAAAA_0001);
+    assert_eq!(c.regs.r[5], 0xBBBB_0002);
+    let sp = 0x2000_0400u32;
+    c.set_reg(13, sp);
+    for i in 16..20 { c.regs.s[i] = f32::from_bits(0x100 + i as u32); }
+    c.execute_one_wide_with_bus(0xED2D, 0x8B04, &mut bus);      // vpush {d8-d9}
+    assert_eq!(c.regs.r[13], sp - 16);
+    assert_eq!(bus.read32(sp - 16, 0), 0x110);
+    assert_eq!(bus.read32(sp - 4, 0), 0x113);
+    for i in 16..20 { c.regs.s[i] = 0.0; }
+    c.execute_one_wide_with_bus(0xECBD, 0x8B04, &mut bus);      // vpop {d8-d9}
+    assert_eq!(c.regs.r[13], sp);
+    assert_eq!(c.regs.s[19].to_bits(), 0x113);
+    c.set_reg(0, sp - 16);
+    c.execute_one_wide_with_bus(0xECB0, 0x0B04, &mut bus);      // vldmia r0!, {d0-d1}
+    assert_eq!(c.regs.r[0], sp);
+    assert_eq!(c.regs.s[0].to_bits(), 0x110);
+    assert_eq!(c.regs.s[3].to_bits(), 0x113);
+}
+
 #[test]
 fn fpu_vldr_positive_offset() {
     let (mut c, mut bus) = core_and_bus();
