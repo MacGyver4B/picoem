@@ -261,6 +261,10 @@ impl ThreadedEmulator {
             // handoff point.
             bootlock_stat: _,
             bootram_write_once: _,
+            // The pad model is Serial-only (EmulatorBuilder::pad_model).
+            pad_model: _,
+            pad_masks: _,
+            pad_state: _,
         } = bus;
 
         let shared_mem = Arc::new(SharedMemory::from_memory(

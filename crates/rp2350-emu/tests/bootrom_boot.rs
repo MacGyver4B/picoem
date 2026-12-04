@@ -127,6 +127,62 @@ fn bootrom_boots_sdk_image_from_flash() {
     }
 }
 
+/// With the pad model the SDK's `gpio_init` sequence (pad IE, FUNCSEL =
+/// SIO, clear ISO) is what makes GPIO 25 appear on the pin; an untouched
+/// pin stays isolated with IE = 0.
+#[test]
+fn pad_model_follows_sdk_gpio_init() {
+    let mut emu = EmulatorBuilder::new(Config::default())
+        .package(Package::Qfn80)
+        .pad_model(true)
+        .build()
+        .unwrap();
+    emu.load_bootrom(BOOTROM_A4);
+    emu.load_flash(&rom("sdk_boot.bin"));
+    emu.reset();
+    assert_eq!(emu.gpio_read_all(), 0, "reset: no pin driven");
+    boot_to_main(&mut emu);
+    for _ in 0..1000 {
+        emu.run(64).unwrap();
+        if emu.gpio_read(25) {
+            break;
+        }
+    }
+    assert!(emu.gpio_read(25), "GPIO 25 on the pad after gpio_init");
+    assert_eq!(
+        emu.bus.read32(0x4002_8000 + 25 * 8 + 4, 0) & 0x1F,
+        5,
+        "FUNCSEL SIO"
+    );
+    assert_eq!(
+        emu.bus.read32(0x4003_8004 + 25 * 4, 0) & 0x1C0,
+        0x40,
+        "IE, no OD/ISO"
+    );
+    // GPIO25_STATUS: OUTTOPAD, OETOPAD, INFROMPAD
+    let status = emu.bus.read32(0x4002_8000 + 25 * 8, 0);
+    assert_eq!(status & 0x2_2200, 0x2_2200, "STATUS {status:#x}");
+    // SIO GPIO_IN sees the pin back
+    assert_ne!(emu.bus.read32(0xD000_0004, 0) & (1 << 25), 0);
+    // GPIO 24 untouched: an external high reaches the pad but not GPIO_IN
+    emu.bus.gpio_external_mask = 1 << 24;
+    emu.bus
+        .gpio_external_in
+        .store(1 << 24, std::sync::atomic::Ordering::Relaxed);
+    emu.run(64).unwrap();
+    assert!(emu.gpio_read(24));
+    assert_eq!(emu.bus.read32(0xD000_0004, 0) & (1 << 24), 0, "IE=0, ISO");
+    // a stray SIO output on GPIO 24 does not drive it either
+    emu.bus.gpio_external_mask = 0;
+    emu.bus.write32(0xD000_0038, 1 << 24, 0); // GPIO_OE_SET
+    emu.bus.write32(0xD000_0018, 1 << 24, 0); // GPIO_OUT_SET
+    emu.run(64).unwrap();
+    assert!(
+        !emu.gpio_read(24),
+        "FUNCSEL NULL: SIO does not reach the pin"
+    );
+}
+
 #[test]
 fn xip_windows_reach_flash_beyond_16k() {
     let mut emu = EmulatorBuilder::new(Config::default()).build().unwrap();

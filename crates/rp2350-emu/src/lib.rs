@@ -572,6 +572,9 @@ impl Emulator {
         }
         self.bus.gpio_in.store(0, Ordering::Relaxed);
         self.bus.gpio_in_hi.store(0, Ordering::Relaxed);
+        self.bus.io_bank0.reset();
+        self.bus.pads_bank0.reset();
+        self.bus.pad_state = Default::default();
         // External-input stimulus (harness-owned pin forcing) survives
         // reset only if the harness re-applies it post-reset. Clearing
         // here matches the real-silicon model: any host stimulus must
@@ -1245,6 +1248,10 @@ impl Emulator {
     /// otherwise be recomputed every tick. Mask-clear bits reflect whatever
     /// SIO/PIO produced; mask-set bits reflect `gpio_external_in`.
     pub(crate) fn update_gpio(&mut self) {
+        if self.bus.pad_model {
+            self.update_gpio_pads();
+            return;
+        }
         let mut out_lo = self.bus.sio.gpio_out & self.bus.sio.gpio_oe;
         let mut out_hi = self.bus.sio.gpio_hi_out & self.bus.sio.gpio_hi_oe & 0xFFFF; // GPIO 32..47 only
         for pio in &self.bus.pio {
@@ -1268,13 +1275,56 @@ impl Emulator {
         );
     }
 
+    /// `update_gpio` with the pad model on: route SIO/PIO through FUNCSEL,
+    /// the IO_BANK0 overrides and PADS_BANK0 (see
+    /// `peripherals::pad_model`). `gpio_in` becomes what the chip reads;
+    /// the pad level for `gpio_read`/`gpio_read_all` is `pad_state.level`.
+    fn update_gpio_pads(&mut self) {
+        use crate::peripherals::pad_model::{PadInputs, evaluate};
+        let bus = &mut self.bus;
+        bus.pad_masks.refresh(&bus.io_bank0, &bus.pads_bank0);
+        let sio_out = bus.sio.gpio_out as u64 | ((bus.sio.gpio_hi_out as u64 & 0xFFFF) << 32);
+        let sio_oe = bus.sio.gpio_oe as u64 | ((bus.sio.gpio_hi_oe as u64 & 0xFFFF) << 32);
+        let mut inputs = PadInputs {
+            out: [sio_out, 0, 0, 0],
+            oe: [sio_oe, 0, 0, 0],
+            ext_mask: bus.gpio_external_mask as u64 | ((bus.gpio_external_mask_hi as u64) << 32),
+            ext_val: bus.gpio_external_in.load(Ordering::Relaxed) as u64
+                | ((bus.gpio_external_in_hi.load(Ordering::Relaxed) as u64) << 32),
+        };
+        for (k, pio) in bus.pio.iter().enumerate().take(3) {
+            let (lo, hi) = pio.local_to_physical_pins(pio.pad_out);
+            inputs.out[k + 1] = lo as u64 | ((hi as u64) << 32);
+            let (lo, hi) = pio.local_to_physical_pins(pio.pad_oe);
+            inputs.oe[k + 1] = lo as u64 | ((hi as u64) << 32);
+        }
+        let o = evaluate(&bus.pad_masks, &mut bus.pad_state, &inputs);
+        bus.gpio_in.store(o.input as u32, Ordering::Relaxed);
+        bus.gpio_in_hi
+            .store((o.input >> 32) as u32 & 0xFFFF, Ordering::Relaxed);
+        bus.io_bank0.status_out = o.to_pad_out;
+        bus.io_bank0.status_oe = o.to_pad_oe;
+        bus.io_bank0.status_in = o.from_pad;
+    }
+
+    /// Pad level of all pins: with the pad model what is on the pins,
+    /// otherwise the merged input (historical behaviour).
+    #[inline]
+    fn pin_levels(&self) -> u64 {
+        if self.bus.pad_model {
+            self.bus.pad_state.level
+        } else {
+            (self.bus.gpio_in.load(Ordering::Relaxed) as u64)
+                | ((self.bus.gpio_in_hi.load(Ordering::Relaxed) as u64) << 32)
+        }
+    }
+
     /// Read a GPIO pin from the merged pin state. Debug-only: asserts
     /// the emulator has not been promoted into Threaded mode.
     pub fn gpio_read(&self, pin: u8) -> bool {
         self.assert_not_placeholder();
         match pin {
-            0..=31 => (self.bus.gpio_in.load(Ordering::Relaxed) >> pin) & 1 != 0,
-            32..=47 => (self.bus.gpio_in_hi.load(Ordering::Relaxed) >> (pin - 32)) & 1 != 0,
+            0..=47 => (self.pin_levels() >> pin) & 1 != 0,
             _ => false,
         }
     }
@@ -1286,8 +1336,7 @@ impl Emulator {
     /// asserts the emulator has not been promoted into Threaded mode.
     pub fn gpio_read_all(&self) -> u64 {
         self.assert_not_placeholder();
-        (self.bus.gpio_in.load(Ordering::Relaxed) as u64)
-            | ((self.bus.gpio_in_hi.load(Ordering::Relaxed) as u64) << 32)
+        self.pin_levels()
     }
 
     /// Placeholder-guard message shared by the typed accessors below.
@@ -1378,7 +1427,11 @@ impl Emulator {
 
     /// Attach an off-chip I2C target model to I2C0 (`index` 0) or I2C1
     /// (`index` 1); see [`peripherals::i2c::I2cTarget`].
-    pub fn i2c_attach_target(&mut self, index: usize, target: Box<dyn peripherals::i2c::I2cTarget>) {
+    pub fn i2c_attach_target(
+        &mut self,
+        index: usize,
+        target: Box<dyn peripherals::i2c::I2cTarget>,
+    ) {
         self.assert_not_placeholder();
         self.bus.i2c[index & 1].attach_target(target);
     }
@@ -1580,6 +1633,7 @@ pub struct EmulatorBuilder {
     execution: ExecutionModel,
     psram: Option<usize>,
     peripheral_quantum: u32,
+    pad_model: bool,
 }
 
 impl EmulatorBuilder {
@@ -1592,6 +1646,7 @@ impl EmulatorBuilder {
             execution: ExecutionModel::default(),
             psram: None,
             peripheral_quantum: 0,
+            pad_model: false,
         }
     }
 
@@ -1632,6 +1687,21 @@ impl EmulatorBuilder {
     /// ignores it.
     pub fn peripheral_quantum(mut self, cycles: u32) -> Self {
         self.peripheral_quantum = cycles.min(1024);
+        self
+    }
+
+    /// Gate the GPIO pins like silicon (default off = historical picoem
+    /// behaviour, SIO/PIO outputs always reach the pins): only the
+    /// function selected in `IO_BANK0 GPIOn_CTRL.FUNCSEL` (SIO, PIO0/1/2)
+    /// drives a pin, the OUT/OE/IN overrides apply, and `PADS_BANK0`
+    /// isolation (set at reset), output disable, input enable (clear at
+    /// reset) and the pulls take effect. Firmware therefore has to call
+    /// `gpio_init` / `gpio_set_function` / `pio_gpio_init` as on the chip.
+    /// `gpio_read*` report the pad level, SIO `GPIO_IN` and PIO the
+    /// input after IE/ISO/INOVER. Serial only; the threaded runtime
+    /// ignores it.
+    pub fn pad_model(mut self, on: bool) -> Self {
+        self.pad_model = on;
         self
     }
 
@@ -1739,6 +1809,8 @@ impl EmulatorBuilder {
         };
         // Silence unused-atomics warning on RiscV arm (no atomics wired yet).
         let _ = &atomics;
+        let mut bus = bus;
+        bus.pad_model = self.pad_model;
         let emu = Emulator {
             cores,
             bus,

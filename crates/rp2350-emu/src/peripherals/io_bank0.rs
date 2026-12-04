@@ -4,13 +4,13 @@
 //! Phase 2 of the RP2350 peripheral coverage plan (HLD V5 §5.8). 48
 //! user GPIOs — each has:
 //!
-//! * `GPIOn_STATUS` at `0x00 + n*0x08` — read-only mirror of CTRL.
-//!   For V5 scope we return the stored CTRL word; firmware writes to
-//!   STATUS are ignored.
-//! * `GPIOn_CTRL` at `0x04 + n*0x08` — plain-storage 32-bit word
-//!   covering FUNCSEL, OUTOVER, OEOVER, INOVER, IRQOVER (datasheet
-//!   §9.11.2.1). **No active pin routing** — peripherals do not drive
-//!   pin state through FUNCSEL in V5 (§4 observability constraint).
+//! * `GPIOn_STATUS` at `0x00 + n*0x08` — OUTTOPAD (bit 9), OETOPAD
+//!   (13), INFROMPAD (17) as last computed by the pad model
+//!   (`EmulatorBuilder::pad_model`); 0 without it. Writes are ignored.
+//! * `GPIOn_CTRL` at `0x04 + n*0x08` — FUNCSEL, OUTOVER, OEOVER, INOVER,
+//!   IRQOVER (datasheet §9.11.2.1), reset FUNCSEL = 0x1F (NULL). With
+//!   the pad model, FUNCSEL 5 (SIO) and 6/7/8 (PIO0/1/2) route outputs
+//!   and the overrides apply; other functions do not drive pins.
 //!
 //! After the 48-pin CTRL/STATUS pairs, the per-proc interrupt registers:
 //!
@@ -65,9 +65,21 @@ const DORMANT_WAKE_INTS_OFFSET: u32 =
     DORMANT_WAKE_INTF_OFFSET + INT_GROUP_COUNT as u32 * INT_GROUP_BYTES;
 
 /// Plain-storage IO_BANK0 register set.
+/// Writable GPIOn_CTRL bits: FUNCSEL 4:0, OUTOVER 13:12, OEOVER 15:14,
+/// INOVER 17:16, IRQOVER 29:28.
+const CTRL_MASK: u32 = 0x3003_F01F;
+/// GPIOn_CTRL reset: FUNCSEL = 0x1F (NULL).
+pub const CTRL_RESET: u32 = 0x1F;
+
 pub struct IoBank0Regs {
     /// CTRL per GPIO.
     ctrl: [u32; GPIO_COUNT],
+    /// Bumped on every CTRL write — the pad model's dirty check.
+    pub(crate) generation: u32,
+    /// Pin state for STATUS, written by the pad model (bit n = GPIO n).
+    pub(crate) status_out: u64,
+    pub(crate) status_oe: u64,
+    pub(crate) status_in: u64,
     /// INTR / per-proc / dormant interrupt words. 6 groups × 9 sections
     /// = 54 words total.
     intr: [u32; INT_GROUP_COUNT],
@@ -82,7 +94,11 @@ pub struct IoBank0Regs {
 impl IoBank0Regs {
     pub fn new() -> Self {
         Self {
-            ctrl: [0; GPIO_COUNT],
+            ctrl: [CTRL_RESET; GPIO_COUNT],
+            generation: 0,
+            status_out: 0,
+            status_oe: 0,
+            status_in: 0,
             intr: [0; INT_GROUP_COUNT],
             proc0_inte: [0; INT_GROUP_COUNT],
             proc0_intf: [0; INT_GROUP_COUNT],
@@ -94,7 +110,14 @@ impl IoBank0Regs {
     }
 
     pub fn reset(&mut self) {
+        let generation = self.generation.wrapping_add(1);
         *self = Self::new();
+        self.generation = generation;
+    }
+
+    /// Stored GPIOn_CTRL word.
+    pub fn ctrl(&self, pin: usize) -> u32 {
+        self.ctrl[pin]
     }
 
     /// Decode an offset into `(gpio, field)` if it lands in the per-GPIO
@@ -150,7 +173,12 @@ impl IoBank0Regs {
     pub fn read32(&mut self, offset: u32) -> u32 {
         if let Some((gpio, field)) = Self::decode_gpio_offset(offset) {
             return match field {
-                GPIO_STATUS_OFFSET => self.ctrl[gpio], // STATUS mirrors CTRL in V5
+                GPIO_STATUS_OFFSET => {
+                    let bit = |m: u64| ((m >> gpio) & 1) as u32;
+                    (bit(self.status_out) << 9)
+                        | (bit(self.status_oe) << 13)
+                        | (bit(self.status_in) << 17)
+                }
                 GPIO_CTRL_OFFSET => self.ctrl[gpio],
                 _ => 0,
             };
@@ -180,7 +208,8 @@ impl IoBank0Regs {
                 GPIO_CTRL_OFFSET => {
                     let mut stored = self.ctrl[gpio];
                     apply_alias_rmw(&mut stored, value, alias);
-                    self.ctrl[gpio] = stored;
+                    self.ctrl[gpio] = stored & CTRL_MASK;
+                    self.generation = self.generation.wrapping_add(1);
                 }
                 _ => {}
             }
@@ -257,9 +286,9 @@ mod tests {
     }
 
     #[test]
-    fn reset_defaults_all_zero() {
+    fn reset_defaults_funcsel_null() {
         let b = IoBank0Regs::new();
-        assert_eq!(b.ctrl.iter().sum::<u32>(), 0);
+        assert!(b.ctrl.iter().all(|&c| c == CTRL_RESET));
     }
 
     #[test]
@@ -274,15 +303,19 @@ mod tests {
     fn gpio_ctrl_roundtrips_for_last_pin() {
         let mut b = IoBank0Regs::new();
         b.write32(gpio_ctrl_offset(47), 0xDEAD_BEEF, 0);
-        assert_eq!(b.read32(gpio_ctrl_offset(47)), 0xDEAD_BEEF);
+        assert_eq!(b.read32(gpio_ctrl_offset(47)), 0xDEAD_BEEF & CTRL_MASK);
     }
 
     #[test]
-    fn status_reads_cap_ctrl_in_v5() {
+    fn status_reports_pad_model_state() {
         let mut b = IoBank0Regs::new();
         b.write32(gpio_ctrl_offset(5), 0x0000_1234, 0);
-        // STATUS mirrors CTRL — V5 plain-storage model.
-        assert_eq!(b.read32(gpio_status_offset(5)), 0x0000_1234);
+        assert_eq!(b.read32(gpio_status_offset(5)), 0, "not CTRL");
+        b.status_out = 1 << 5;
+        b.status_oe = 1 << 5;
+        b.status_in = 1 << 6;
+        assert_eq!(b.read32(gpio_status_offset(5)), (1 << 9) | (1 << 13));
+        assert_eq!(b.read32(gpio_status_offset(6)), 1 << 17);
     }
 
     #[test]

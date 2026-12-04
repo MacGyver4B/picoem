@@ -30,12 +30,40 @@ Still open, none of them needed by the test image:
    with `PICO_BOOTROM_LOCKING_ENABLED` hang there in Threaded mode.
 4. **CPACR reset value** is `0x00F0_0000` (CP10/11 on); silicon resets to
    0. The bootrom overwrites it, direct-boot callers may rely on it.
-5. **Pads/FUNCSEL:** SIO outputs reach the pins regardless of
-   `PADS_BANK0.ISO` and `IO_BANK0` FUNCSEL, so firmware that forgets
-   `gpio_set_function` still "works" in picoem.
+5. **Pads/FUNCSEL:** modelled since 2026-12-04, but opt-in
+   (`EmulatorBuilder::pad_model(true)`, see "GPIO pad model" below);
+   by default SIO/PIO outputs still reach the pins unconditionally.
 6. **RCP:** `canary_get` ignores the tag; operations before the salt is
    seeded pass (silicon faults); `rcp_random_byte` is a xorshift, not the
    delay PRNG; no random delays.
+
+## GPIO pad model — remaining gaps (2026-12-04, rp2350b-fixes)
+
+`EmulatorBuilder::pad_model(true)` (`peripherals/pad_model.rs`) routes
+pins through FUNCSEL (SIO, PIO0/1/2), OUTOVER/OEOVER/INOVER and the pad
+(ISO latch, OD, IE, pull-up/-down/keeper); IO_BANK0 STATUS reports
+OUTTOPAD/OETOPAD/INFROMPAD. IO_BANK0 CTRL (FUNCSEL 0x1F, writable-bit
+mask) and PADS_BANK0 (0x116) now reset to the silicon values in both
+modes. Tests: `pad_model::tests`, `bootrom_boot::pad_model_follows_sdk_gpio_init`.
+Costs ~3-6 % with the model on (petSD2), nothing with it off.
+
+Still open:
+
+1. **Default off** — hundreds of unit tests, harnesses and oracles drive
+   SIO without `gpio_set_function`. Turning it on by default needs those
+   to configure the pins (or a direct-boot helper that does what the SDK
+   does).
+2. **Other functions drive no pins**: UART, SPI, I2C, PWM, HSTX, clock
+   GPOUT, QMI CS1 (funcsel 9) — those peripherals have no pin-level model.
+3. **GPIO interrupts**: `INTR`/`PROCn_INTE/INTS` are plain storage; pin
+   edges/levels raise no `IO_IRQ_BANK0` (`gpio_set_irq_enabled` callbacks
+   never fire). IRQOVER is stored only.
+4. **RESETS**: asserting IO_BANK0/PADS_BANK0 reset does not restore the
+   register defaults (only `Emulator::reset` does).
+5. **QFN60** (RP2350A) still models 48 pads; GPIO 30..47 do not exist there.
+6. **Threaded runtime** ignores the pad model.
+7. Pad drive strength, slew, Schmitt and `VOLTAGE_SELECT` have no effect;
+   a pin with neither pull floats to 0.
 
 ## Runtime clock changes — remaining gaps (2026-12-04, rp2350b-fixes)
 

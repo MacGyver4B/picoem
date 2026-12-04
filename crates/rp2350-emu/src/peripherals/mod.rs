@@ -28,6 +28,7 @@ pub mod i2c;
 pub mod inert;
 pub mod io_bank0;
 pub mod otp;
+pub mod pad_model;
 pub mod pads_bank0;
 pub mod powman;
 pub mod psm;

@@ -534,6 +534,12 @@ pub struct Bus {
     ///
     /// Defaults to 0. Companion to [`Self::gpio_external_mask`].
     pub gpio_external_mask_hi: u32,
+    /// Opt-in pad model (`EmulatorBuilder::pad_model`): FUNCSEL, the
+    /// IO_BANK0 overrides and PADS_BANK0 ISO/OD/IE/pulls gate the pins.
+    /// See `peripherals::pad_model`.
+    pub(crate) pad_model: bool,
+    pub(crate) pad_masks: crate::peripherals::pad_model::PadMasks,
+    pub(crate) pad_state: crate::peripherals::pad_model::PadState,
     /// Dirty-range log for per-core decode caches. Every SRAM / ROM /
     /// XIP write pushes the target halfword address(es) here; the driver
     /// (`Emulator::step` in the single-threaded path) drains this into
@@ -697,6 +703,9 @@ impl Bus {
             gpio_external_mask: 0,
             gpio_external_in_hi: AtomicU32::new(0),
             gpio_external_mask_hi: 0,
+            pad_model: false,
+            pad_masks: Default::default(),
+            pad_state: Default::default(),
             // Dirty-range log for per-core decode caches. 16 entries up
             // front — STM tops out at 13 registers, FPU context push
             // spills 16 words. Matches `WorkerBus::pending_cache_invalidations`.
