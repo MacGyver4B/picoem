@@ -169,6 +169,11 @@ impl SpiRegs {
         }
     }
 
+    /// Front of the RX FIFO without popping (debug peek of SSPDR).
+    pub fn peek_rx(&self) -> u32 {
+        self.rx_fifo.front().copied().unwrap_or(0)
+    }
+
     /// Attach `device` with chip select on GPIO `cs_pin`; returns the
     /// previously attached one.
     pub fn attach_device(

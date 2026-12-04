@@ -214,6 +214,11 @@ impl StateMachine {
     /// FIFO is approaching full — real hardware asserts IOCHRDY low at
     /// that point; the harness doesn't model IOCHRDY feedback, so it
     /// polls this instead.
+    /// Front of the RX FIFO without popping (debug peek).
+    pub fn rx_fifo_peek(&self) -> Option<u32> {
+        self.rx_fifo.peek()
+    }
+
     pub fn rx_fifo_level(&self) -> u8 {
         self.rx_fifo.level()
     }

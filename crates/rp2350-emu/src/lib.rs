@@ -12,6 +12,7 @@ pub mod bootrom_hooks;
 pub mod bus;
 pub mod core;
 pub mod core_riscv;
+pub mod debug;
 pub mod dma;
 pub mod dreq;
 pub mod irq;
@@ -369,6 +370,8 @@ pub struct Emulator {
     peripheral_quantum: u32,
     /// Quantum cycles not yet handed to the clocked peripherals.
     peripheral_backlog: u32,
+    /// Breakpoints, watchpoints, semihosting (`debug` module).
+    debug: debug::DebugState,
     /// Execution model chosen at build time; cannot change
     /// post-construction. Dispatch for [`Self::step`] / [`Self::run`] /
     /// [`Self::run_quantum`] branches on this.
@@ -513,7 +516,13 @@ impl Emulator {
         match &mut self.cores {
             Cores::Arm(arm) => {
                 for i in 0..2 {
+                    // Debug configuration is host-side and survives reset.
+                    let semihosting = arm[i].semihosting;
+                    let watch = std::mem::take(&mut arm[i].watch);
                     arm[i] = CortexM33::new(i as u8, Arc::clone(&atomics));
+                    arm[i].semihosting = semihosting;
+                    arm[i].watch_on = !watch.is_empty();
+                    arm[i].watch = watch;
                     arm[i].regs.msp = initial_sp;
                     arm[i].regs.r[13] = initial_sp;
                     arm[i].regs.set_pc(reset_vector & !1);
@@ -726,6 +735,7 @@ impl Emulator {
             }
             return Err(EmulatorError::NotSupportedInThreadedMode);
         }
+        self.debug.halt_now = false;
         Ok(self.step_serial())
     }
 
@@ -757,7 +767,11 @@ impl Emulator {
         // `wrk_docs/2026.04.15 - HLD - PLL LOCK Modelling.md` §6 P2)
         // observe a current cycle. Staleness is bounded by one quantum.
         self.bus.master_cycle = self.clock.cycles;
-        let target = self.clock.cycles + self.step_quantum as u64;
+        // A quantum cut short by a debug stop is resumed with its target.
+        let target = match self.debug.resume_target.take() {
+            Some(t) => t,
+            None => self.clock.cycles + self.step_quantum as u64,
+        };
 
         // (b) Pre-step region-scoped drain. Firmware-loading paths
         // (`load_bootrom`/`load_flash`) and `Bus::invalidate_all` set
@@ -785,7 +799,21 @@ impl Emulator {
         self.update_gpio();
 
         match &mut self.cores {
-            Cores::Arm(cs) => step_pair_arm(cs, &mut self.bus, target),
+            Cores::Arm(cs) => {
+                if self.debug.needs_slow_path() {
+                    let cycles = self.clock.cycles;
+                    if !step_pair_arm_debug(cs, &mut self.bus, &mut self.debug, target, cycles) {
+                        // stopped mid-quantum: time stands still here
+                        self.debug.resume_target = Some(target);
+                        return self.clock.cycles;
+                    }
+                } else {
+                    step_pair_arm(cs, &mut self.bus, target);
+                }
+                if cs[0].semihost_pending() || cs[1].semihost_pending() {
+                    debug_semihost_service(cs, &mut self.bus, &mut self.debug, self.clock.cycles);
+                }
+            }
             Cores::RiscV(cs) => step_pair_riscv(cs, &mut self.bus, target),
         }
 
@@ -880,8 +908,12 @@ impl Emulator {
     pub fn run(&mut self, cycles: u64) -> Result<u64, EmulatorError> {
         if self.execution_model == ExecutionModel::Serial {
             let target = self.clock.cycles + cycles;
+            self.debug.halt_now = false;
             while self.clock.cycles < target {
                 self.step_serial();
+                if self.debug.halt_now {
+                    break;
+                }
             }
             return Ok(self.clock.cycles);
         }
@@ -1071,6 +1103,7 @@ impl Emulator {
             shutdown_requested: self.shutdown_requested,
             peripheral_quantum: self.peripheral_quantum,
             peripheral_backlog: 0,
+            debug: Default::default(),
         };
         self.threaded = Some(threaded::ThreadedEmulator::from_emulator(seeded));
         // Mark the flat fields as dead state — they now hold
@@ -1441,6 +1474,91 @@ impl Emulator {
         }
     }
 
+    /// Install the debug host (breakpoint/watchpoint/semihosting
+    /// callbacks, see [`debug`]); returns the previous one. Serial only.
+    pub fn debug_set_host(
+        &mut self,
+        host: Box<dyn debug::DebugHost>,
+    ) -> Option<Box<dyn debug::DebugHost>> {
+        self.debug.host.replace(host)
+    }
+
+    /// Remove and return the debug host.
+    pub fn debug_take_host(&mut self) -> Option<Box<dyn debug::DebugHost>> {
+        self.debug.host.take()
+    }
+
+    /// Breakpoint on core `core` (0/1) at `addr` (bit 0 ignored).
+    pub fn debug_break_add(&mut self, core: usize, addr: u32) {
+        let b = &mut self.debug.breaks[core & 1];
+        if !b.contains(&(addr & !1)) {
+            b.push(addr & !1);
+        }
+    }
+
+    pub fn debug_break_remove(&mut self, core: usize, addr: u32) {
+        self.debug.breaks[core & 1].retain(|&a| a != addr & !1);
+    }
+
+    /// Remove all breakpoints.
+    pub fn debug_break_clear(&mut self) {
+        self.debug.breaks = Default::default();
+    }
+
+    /// Watch `len` bytes from `start` for `kind` accesses by either core
+    /// (memory, peripheral and PPB registers; not instruction fetches,
+    /// not DMA). Returns an id for [`Self::debug_watch_remove`].
+    pub fn debug_watch_add(&mut self, start: u32, len: u32, kind: debug::WatchKind) -> u32 {
+        let id = self.debug.next_watch_id;
+        self.debug.next_watch_id += 1;
+        let end = start.wrapping_add(len.max(1) - 1);
+        self.debug
+            .watches
+            .push((id, debug::WatchRange { start, end, kind }));
+        self.sync_watches();
+        id
+    }
+
+    pub fn debug_watch_remove(&mut self, id: u32) {
+        self.debug.watches.retain(|(i, _)| *i != id);
+        self.sync_watches();
+    }
+
+    fn sync_watches(&mut self) {
+        let list: Vec<debug::WatchRange> = self.debug.watches.iter().map(|(_, w)| *w).collect();
+        if let Cores::Arm(cs) = &mut self.cores {
+            for c in cs.iter_mut() {
+                c.watch = list.clone();
+                c.watch_on = !list.is_empty();
+            }
+        }
+    }
+
+    /// Why the last `run()`/`step()` returned early (cleared by this
+    /// call).
+    pub fn debug_take_stop(&mut self) -> Option<debug::StopReason> {
+        self.debug.stop.take()
+    }
+
+    /// Semihosting text collected while no debug host is installed.
+    pub fn semihost_take_output(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.debug.semihost_out)
+    }
+
+    /// Debug access outside a callback (registers, side-effect-free
+    /// memory reads) — e.g. after a breakpoint halted `run()`.
+    pub fn debug_ctx(&mut self) -> debug::DebugCtx<'_> {
+        let cycles = self.clock.cycles;
+        let cores = self.cores.expect_arm_mut();
+        debug::DebugCtx {
+            cores,
+            bus: &mut self.bus,
+            breaks: &mut self.debug.breaks,
+            halt: &mut self.debug.halt_now,
+            cycles,
+        }
+    }
+
     /// Direct memory read (bypasses bus timing). Debug-only: asserts
     /// the emulator has not been promoted into Threaded mode.
     pub fn peek(&self, addr: u32) -> u32 {
@@ -1678,6 +1796,178 @@ fn step_pair_arm(cs: &mut [CortexM33; 2], bus: &mut Bus, target: u64) {
     }
 }
 
+/// `step_pair_arm` with breakpoints and watchpoints: the host runs
+/// between instructions, no emulated time passes. Returns `false` when a
+/// stop was requested (the quantum resumes on the next step).
+fn step_pair_arm_debug(
+    cs: &mut [CortexM33; 2],
+    bus: &mut Bus,
+    dbg: &mut debug::DebugState,
+    target: u64,
+    cycles: u64,
+) -> bool {
+    use debug::{BreakAction, DebugCtx, StopReason, WatchAction};
+    for core_id in 0..2 {
+        let pending = bus.atomics.take_irq_pending(core_id);
+        if pending != 0 {
+            cs[core_id].ppb.merge_irq_pending(pending);
+        }
+        while !cs[core_id].is_halted()
+            && !cs[core_id].is_wfe_waiting()
+            && cs[core_id].cycles < target
+        {
+            let pc = cs[core_id].regs.pc();
+            if dbg.skip[core_id] != Some(pc) && dbg.breaks[core_id].contains(&pc) {
+                let mut host = dbg.host.take();
+                let action = match host.as_mut() {
+                    Some(h) => {
+                        let mut ctx = DebugCtx {
+                            cores: cs,
+                            bus,
+                            breaks: &mut dbg.breaks,
+                            halt: &mut dbg.halt_now,
+                            cycles,
+                        };
+                        h.breakpoint(&mut ctx, core_id, pc)
+                    }
+                    None => BreakAction::Halt,
+                };
+                if dbg.host.is_none() {
+                    dbg.host = host;
+                }
+                match action {
+                    BreakAction::Remove => dbg.breaks[core_id].retain(|&a| a != pc),
+                    BreakAction::Halt => dbg.halt_now = true,
+                    BreakAction::Continue => {}
+                }
+                dbg.skip[core_id] = Some(pc);
+                if dbg.halt_now {
+                    dbg.stop = Some(StopReason::Breakpoint { core: core_id, pc });
+                    return false;
+                }
+            }
+            let cyc = cs[core_id].cycles;
+            cs[core_id].ppb.update_latest_cycles(cyc);
+            cs[core_id].debug_insn_pc = pc;
+            cs[core_id].step(bus);
+            dbg.skip[core_id] = None;
+            if !bus.pending_cache_invalidations.is_empty() {
+                cs[core_id].invalidate_decode_cache_entries(&bus.pending_cache_invalidations);
+                bus.pending_cache_invalidations.clear();
+            }
+            if bus.pending_invalidation_regions != 0 {
+                let regions = bus.pending_invalidation_regions;
+                cs[0].invalidate_decode_cache_regions(regions);
+                cs[1].invalidate_decode_cache_regions(regions);
+                bus.pending_invalidation_regions = 0;
+            }
+            if !cs[core_id].watch_hits.is_empty() {
+                let hits = std::mem::take(&mut cs[core_id].watch_hits);
+                let mut host = dbg.host.take();
+                for hit in &hits {
+                    let action = match host.as_mut() {
+                        Some(h) => {
+                            let mut ctx = DebugCtx {
+                                cores: cs,
+                                bus,
+                                breaks: &mut dbg.breaks,
+                                halt: &mut dbg.halt_now,
+                                cycles,
+                            };
+                            h.watchpoint(&mut ctx, hit)
+                        }
+                        None => WatchAction::Halt,
+                    };
+                    if action == WatchAction::Halt {
+                        dbg.halt_now = true;
+                    }
+                    if dbg.halt_now && dbg.stop.is_none() {
+                        dbg.stop = Some(StopReason::Watchpoint(*hit));
+                    }
+                }
+                if dbg.host.is_none() {
+                    dbg.host = host;
+                }
+            }
+            if cs[core_id].semihost_pending() {
+                debug_semihost_service(cs, bus, dbg, cycles);
+            }
+            if dbg.halt_now {
+                // resume this core after the instruction it just ran
+                return false;
+            }
+        }
+        let cyc = cs[core_id].cycles;
+        cs[core_id].ppb.update_latest_cycles(cyc);
+        let peer = 1 - core_id;
+        if cs[peer].exclusive_address.is_some() && cs[core_id].did_write_this_quantum {
+            cs[peer].exclusive_address = None;
+        }
+        cs[core_id].did_write_this_quantum = false;
+    }
+    true
+}
+
+/// Deliver semihosting output and answer deferred semihosting calls
+/// (SYS_CLOCK here, the rest via the host); no emulated time passes.
+fn debug_semihost_service(
+    cs: &mut [CortexM33; 2],
+    bus: &mut Bus,
+    dbg: &mut debug::DebugState,
+    cycles: u64,
+) {
+    use debug::{DebugCtx, StopReason};
+    for core_id in 0..2 {
+        if !cs[core_id].semihost_out.is_empty() {
+            let text = std::mem::take(&mut cs[core_id].semihost_out);
+            match dbg.host.as_mut() {
+                Some(h) => h.semihost_output(core_id, &text),
+                None => {
+                    if dbg.semihost_out.len() < (1 << 20) {
+                        dbg.semihost_out.extend_from_slice(&text);
+                    }
+                }
+            }
+        }
+        if let Some(code) = cs[core_id].semihost_exit.take() {
+            dbg.stop = Some(StopReason::SemihostExit {
+                core: core_id,
+                code,
+            });
+            dbg.halt_now = true;
+        }
+        if let Some((op, arg)) = cs[core_id].semihost_request.take() {
+            let answer = if op == 0x10 {
+                // SYS_CLOCK: centiseconds of emulated time
+                let hz = bus.clock_tree.sys_clk_hz.max(1) as u64;
+                Some((cs[core_id].cycles * 100 / hz) as u32)
+            } else {
+                let mut host = dbg.host.take();
+                let halt_before = dbg.halt_now;
+                let a = host.as_mut().and_then(|h| {
+                    let mut ctx = DebugCtx {
+                        cores: cs,
+                        bus,
+                        breaks: &mut dbg.breaks,
+                        halt: &mut dbg.halt_now,
+                        cycles,
+                    };
+                    h.semihost_call(&mut ctx, core_id, op, arg)
+                });
+                if dbg.host.is_none() {
+                    dbg.host = host;
+                }
+                if dbg.halt_now && !halt_before {
+                    dbg.stop = Some(StopReason::Semihost { core: core_id, op });
+                }
+                a
+            };
+            cs[core_id].regs.r[0] = answer.unwrap_or(u32::MAX);
+            bus.atomics.clear_halted(core_id);
+        }
+    }
+}
+
 /// Advance both RISC-V (Hazard3) cores up to `target` cycles. P1a stub:
 /// no per-core PPB stash (RISC-V has no ARMv8-M system-control space),
 /// no WFE (Hazard3 models `wfi` differently — see HLD §4.6, handled in
@@ -1704,6 +1994,7 @@ pub struct EmulatorBuilder {
     psram: Option<usize>,
     peripheral_quantum: u32,
     pad_model: bool,
+    semihosting: bool,
 }
 
 impl EmulatorBuilder {
@@ -1717,6 +2008,7 @@ impl EmulatorBuilder {
             psram: None,
             peripheral_quantum: 0,
             pad_model: false,
+            semihosting: false,
         }
     }
 
@@ -1772,6 +2064,15 @@ impl EmulatorBuilder {
     /// ignores it.
     pub fn pad_model(mut self, on: bool) -> Self {
         self.pad_model = on;
+        self
+    }
+
+    /// Treat `BKPT 0xAB` as an ARM semihosting call (default off: BKPT
+    /// halts the core, as on silicon without a debugger). Output goes to
+    /// the debug host or [`Emulator::semihost_take_output`]; see
+    /// [`debug`]. Serial only.
+    pub fn semihosting(mut self, on: bool) -> Self {
+        self.semihosting = on;
         self
     }
 
@@ -1881,13 +2182,15 @@ impl EmulatorBuilder {
         let _ = &atomics;
         let mut bus = bus;
         bus.pad_model = self.pad_model;
-        let emu = Emulator {
+        let semihosting = self.semihosting;
+        let mut emu = Emulator {
             cores,
             bus,
             clock: Clock { cycles: 0 },
             step_quantum: self.step_quantum,
             peripheral_quantum: self.peripheral_quantum,
             peripheral_backlog: 0,
+            debug: Default::default(),
             execution_model: self.execution,
             #[cfg(all(
                 feature = "threading",
@@ -1922,6 +2225,11 @@ impl EmulatorBuilder {
             bus_is_placeholder: false,
             shutdown_requested: false,
         };
+        if let Cores::Arm(cs) = &mut emu.cores {
+            for c in cs.iter_mut() {
+                c.semihosting = semihosting;
+            }
+        }
         Ok(emu)
     }
 }

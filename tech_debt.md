@@ -37,6 +37,35 @@ Still open, none of them needed by the test image:
    seeded pass (silicon faults); `rcp_random_byte` is a xorshift, not the
    delay PRNG; no random delays.
 
+## Debug interface — remaining gaps (2026-12-05, rp2350b-fixes)
+
+`crate::debug` + `Emulator::debug_*`: breakpoints per core, watchpoints
+on address ranges (memory, peripheral and PPB registers), ARM
+semihosting (`EmulatorBuilder::semihosting`), side-effect-free
+`DebugCtx` reads. `tests/debug_iface.rs` (`roms/rp2350/sdk_debug`) shows
+that a run with breakpoints, watchpoints and a halt reaches SYS_EXIT at
+the same core cycle as without. No cost without points; with points the
+per-instruction debug loop costs ~17 % (petSD2 image).
+
+Still open:
+
+1. Watchpoints see CPU data accesses only: no DMA, no instruction fetch,
+   no CP0 GPIO coprocessor accesses; the hit is reported after the
+   instruction (all its accesses), not mid-instruction.
+2. `DebugCtx::read32` answers `None` for a fixed list of read-sensitive
+   registers (SIO spinlocks, I2C DATA_CMD/CLR_*, TRNG EHR, TIMELR, ADC
+   FIFO, SYST_CSR, interpolator POP, divider results) and peeks UARTDR,
+   SSPDR, PIO RXFn, SIO FIFO_RD. Other peripherals with read side
+   effects (USB, HSTX, SHA256, ...) are read normally.
+3. Semihosting: output and SYS_ISTTY/CLOCK/TIME/ERRNO/HEAPINFO/EXIT are
+   built in; file operations, SYS_READC/READ and the rest need a
+   `DebugHost::semihost_call` (otherwise -1). Without the debug loop a
+   deferred call halts the core until the end of the quantum (the core
+   then catches up, like after WFE); BKPT 0xAB costs 1 cycle. RISC-V
+   `ebreak` semihosting is not modelled.
+4. Threaded runtime: no breakpoints, watchpoints or semihosting delivery.
+5. No gdbserver yet (planned on top of `DebugCtx`/`debug_break_*`).
+
 ## GPIO interrupts and UART host I/O — remaining gaps (2026-12-04, rp2350b-fixes)
 
 IO_BANK0 now raises `IO_IRQ_BANK0` per core from LEVEL_LOW/HIGH (live)
@@ -53,7 +82,7 @@ Still open:
    wake, no QSPI bank (`IO_IRQ_QSPI`); the line is re-asserted every step
    while active (same as PIO IRQs), so a handler that clears late can be
    entered once more. Threaded runtime: not wired.
-2. UART: FIFOs are 16 deep (RP2350: 32); no framing/parity/break errors,
+2. UART: FIFOs are 32 deep as on the RP2350 (since 2026-12-05); no framing/parity/break errors,
    no modem lines (CTS/RTS flow control), host input never overruns (held
    back while the RX FIFO is full); UART pins/FUNCSEL are not involved;
    word length/stop bits do not change the byte time (always 10 bits).

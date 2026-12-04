@@ -143,6 +143,8 @@ impl ThreadedEmulator {
             // The threaded runtime ticks peripherals once per quantum.
             peripheral_quantum: _,
             peripheral_backlog: _,
+            // Breakpoints/watchpoints/semihosting are Serial-only.
+            debug: _,
         } = emu;
         // ThreadedEmulator currently only supports the Arm arm — RISC-V
         // (Hazard3) lives behind the P1a enum but doesn't thread yet.

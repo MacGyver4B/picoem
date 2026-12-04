@@ -1027,6 +1027,90 @@ impl Bus {
         self.boot_ram[off] = val;
     }
 
+    /// Debug peek of FIFO data registers (UARTDR, SSPDR, PIO RXFn, SIO
+    /// FIFO_RD as seen by `core`): the front value without popping.
+    /// `None` for any other address.
+    pub fn debug_peek_fifo32(&self, addr: u32, core: usize) -> Option<u32> {
+        // strip the APB atomic-alias bits [13:12]
+        let a = if addr >> 28 == 0x4 {
+            addr & !0x3000
+        } else {
+            addr
+        };
+        let (base, off) = (a & !0xFFF, a & 0xFFF);
+        match (base, off) {
+            (0x4007_0000, 0) => Some(self.uart[0].peek_rx()),
+            (0x4007_8000, 0) => Some(self.uart[1].peek_rx()),
+            (0x4008_0000, 8) => Some(self.spi[0].peek_rx()),
+            (0x4008_8000, 8) => Some(self.spi[1].peek_rx()),
+            (0x5020_0000 | 0x5030_0000 | 0x5040_0000, 0x020..=0x02C) => {
+                let pio = ((base >> 20) - 0x502) as usize;
+                let sm = ((off - 0x20) / 4) as usize;
+                Some(self.pio[pio].sm[sm].rx_fifo_peek().unwrap_or(0))
+            }
+            (0xD000_0000, 0x058) => {
+                let f = if core == 0 {
+                    self.sio.fifo_1to0_snapshot()
+                } else {
+                    self.sio.fifo_0to1_snapshot()
+                };
+                Some(f.first().copied().unwrap_or(0))
+            }
+            _ => None,
+        }
+    }
+
+    /// Bus read for the debug interface: no wait states, no MMIO trace,
+    /// no bus fault left behind. Memory reads have no side effects;
+    /// callers filter peripheral registers whose read changes state.
+    pub fn debug_read32(&mut self, addr: u32) -> u32 {
+        let saved = (
+            self.extra_wait_states,
+            self.last_access_cycles,
+            self.mmio_trace_enabled,
+            self.atomics.is_bus_fault(0),
+            self.atomics.bus_fault_addr(0),
+        );
+        self.mmio_trace_enabled = false;
+        let v = self.read32(addr & !3, 0);
+        self.extra_wait_states = saved.0;
+        self.last_access_cycles = saved.1;
+        self.mmio_trace_enabled = saved.2;
+        if saved.3 {
+            self.atomics.set_bus_fault(0, saved.4);
+        } else {
+            self.atomics.clear_bus_fault(0);
+        }
+        v
+    }
+
+    /// Bus write for the debug interface (width 1, 2 or 4): no wait
+    /// states, no trace, no bus fault left behind. Memory writes keep the
+    /// decode caches coherent; register writes have their normal effect.
+    pub fn debug_write(&mut self, addr: u32, val: u32, width: u8) {
+        let saved = (
+            self.extra_wait_states,
+            self.last_access_cycles,
+            self.mmio_trace_enabled,
+            self.atomics.is_bus_fault(0),
+            self.atomics.bus_fault_addr(0),
+        );
+        self.mmio_trace_enabled = false;
+        match width {
+            1 => self.write8(addr, val as u8, 0),
+            2 => self.write16(addr, val as u16, 0),
+            _ => self.write32(addr, val, 0),
+        }
+        self.extra_wait_states = saved.0;
+        self.last_access_cycles = saved.1;
+        self.mmio_trace_enabled = saved.2;
+        if saved.3 {
+            self.atomics.set_bus_fault(0, saved.4);
+        } else {
+            self.atomics.clear_bus_fault(0);
+        }
+    }
+
     pub fn boot_ram_read32(&self, addr: u32) -> u32 {
         let off = (addr - 0xEFFF_F000) as usize;
         u32::from_le_bytes([

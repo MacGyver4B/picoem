@@ -15433,8 +15433,8 @@ mod stage2_uart_coverage {
         let mut irqs = 0u64;
         u.write32(UARTLCR_H, 1 << 4 /* FEN */, 0, &mut irqs);
         u.write32(UARTCR, 1 | (1 << 8) /* UARTEN|TXE */, 0, &mut irqs);
-        // Fill TX FIFO up to capacity (16).
-        for _ in 0..16 {
+        // Fill TX FIFO up to capacity (32).
+        for _ in 0..32 {
             u.write32(UARTDR, 0x55, 0, &mut irqs);
         }
         let fr = u.read32(UARTFR);
@@ -15502,8 +15502,8 @@ mod stage2_uart_coverage {
         let mut irqs = 0u64;
         u.write32(UARTLCR_H, 1 << 4, 0, &mut irqs);
         u.write32(UARTCR, 1 | (1 << 8), 0, &mut irqs);
-        // Push 17 bytes; the 17th hits the tx_fifo.len() >= cap branch.
-        for b in 0..17u8 {
+        // Push 33 bytes; the 33rd hits the tx_fifo.len() >= cap branch.
+        for b in 0..33u8 {
             u.write32(UARTDR, b as u32, 0, &mut irqs);
         }
         assert_eq!(u.read32(UARTFR) & (1 << 5), (1 << 5));
@@ -15609,7 +15609,7 @@ mod stage2_uart_coverage {
         u.write32(UARTCR, 1 | (1 << 7) | (1 << 9) | (1 << 8), 0, &mut irqs);
         u.write32(UARTIBRD, 81, 0, &mut irqs);
         u.write32(UARTFBRD, 24, 0, &mut irqs);
-        for _ in 0..16 {
+        for _ in 0..32 {
             u.write32(UARTDR, 0x5A, 0, &mut irqs);
         }
         let t = ClockTree {
@@ -32334,8 +32334,8 @@ mod stage6_periph_long_tail {
             let mut irqs = 0u64;
             u.write32(UARTLCR_H, 1 << 4, 0, &mut irqs);
             u.write32(UARTCR, 1 | (1 << 8), 0, &mut irqs);
-            // Fill to cap (16) then push more.
-            for _ in 0..20u8 {
+            // Fill to cap (32) then push more.
+            for _ in 0..40u8 {
                 u.write32(UARTDR, 0xBB, 0, &mut irqs);
             }
             // FIFO must be full (TXFF=bit 5 of FR set).
@@ -32382,7 +32382,7 @@ mod stage6_periph_long_tail {
             let mut irqs = 0u64;
             u.write32(UARTLCR_H, 1 << 4, 0, &mut irqs);
             u.write32(UARTCR, 1 | (1 << 8), 0, &mut irqs);
-            for _ in 0..16u8 {
+            for _ in 0..32u8 {
                 u.write32(UARTDR, 0xDD, 0, &mut irqs);
             }
             let fr = u.read32(UARTFR);
@@ -32402,8 +32402,8 @@ mod stage6_periph_long_tail {
             u.write32(UARTCR, 1 | (1 << 8) | (1 << 9) | (1 << 7), 0, &mut irqs);
             u.write32(UARTIBRD, 1, 0, &mut irqs);
             u.write32(UARTFBRD, 0, 0, &mut irqs);
-            // Push 16 bytes to fill TX, run loopback to drain into RX.
-            for b in 0..16u8 {
+            // Push 32 bytes to fill TX, run loopback to drain into RX.
+            for b in 0..32u8 {
                 u.write32(UARTDR, b as u32, 0, &mut irqs);
             }
             u.tick(1_000_000, &tree(), &mut irqs);

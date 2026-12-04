@@ -44,6 +44,15 @@ impl PioFifo {
         true
     }
 
+    /// Front value without popping (debug peek).
+    pub fn peek(&self) -> Option<u32> {
+        if self.count == 0 {
+            None
+        } else {
+            Some(self.buf[self.head as usize])
+        }
+    }
+
     /// Pop a value. Returns None if the FIFO is empty.
     pub fn pop(&mut self) -> Option<u32> {
         if self.count == 0 {

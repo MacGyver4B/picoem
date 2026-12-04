@@ -143,8 +143,9 @@ const UART_INT_MASK: u32 = UART_INT_CTS
 /// Captured TX bytes kept for the host before the oldest are dropped.
 pub const UART_CAPTURE_MAX: usize = 1 << 20;
 
-/// FIFO depth (both TX and RX) when `UARTLCR_H.FEN=1`.
-pub const UART_FIFO_DEPTH: usize = 16;
+/// FIFO depth (both TX and RX) when `UARTLCR_H.FEN=1`: 32 on the
+/// RP2350 (its PL011 has 32-entry FIFOs; the ARM default is 16).
+pub const UART_FIFO_DEPTH: usize = 32;
 
 /// PL011 peripheral ID bytes (PID0..3). PL011 r1p5 canonical values.
 const PERIPH_ID: [u32; 4] = [0x11, 0x10, 0x34, 0x00];
@@ -226,6 +227,11 @@ impl UartRegs {
         *self = Self::new(irq, dtx, drx);
         self.tx_out = tx_out;
         self.rx_in = rx_in;
+    }
+
+    /// Front of the RX FIFO without popping (debug peek of UARTDR).
+    pub fn peek_rx(&self) -> u32 {
+        self.rx_fifo.front().copied().unwrap_or(0) as u32
     }
 
     /// Drain the bytes transmitted so far.
@@ -849,15 +855,15 @@ mod tests {
     }
 
     #[test]
-    fn tx_fifo_caps_at_16_when_fen_set() {
+    fn tx_fifo_caps_at_32_when_fen_set() {
         let mut u = u0();
         let mut irqs = 0u64;
         u.write32(UARTLCR_H, UARTLCR_H_FEN, 0, &mut irqs);
         u.write32(UARTCR, UARTCR_UARTEN | UARTCR_TXE, 0, &mut irqs);
-        for i in 0..20u8 {
+        for i in 0..40u8 {
             u.write32(UARTDR, i as u32, 0, &mut irqs);
         }
-        assert_eq!(u.tx_fifo.len(), 16, "FIFO must cap at 16 with FEN=1");
+        assert_eq!(u.tx_fifo.len(), 32, "RP2350 FIFO must cap at 32 with FEN=1");
     }
 
     #[test]

@@ -304,6 +304,19 @@ pub struct CortexM33 {
     /// writes do NOT invalidate the local monitor (per ARM semantics).
     /// Phase 0b.2 of the Threaded Dual-Core Emulation plan.
     pub(crate) did_write_this_quantum: bool,
+    /// Debug: watchpoint ranges mirrored from the emulator, and the hits
+    /// of the current instruction (see `crate::debug`).
+    pub(crate) watch_on: bool,
+    /// PC of the instruction being executed (set by the debug loop).
+    pub(crate) debug_insn_pc: u32,
+    pub(crate) watch: Vec<crate::debug::WatchRange>,
+    pub(crate) watch_hits: Vec<crate::debug::WatchHit>,
+    /// Debug: `BKPT 0xAB` is a semihosting call (see `crate::debug`).
+    pub(crate) semihosting: bool,
+    pub(crate) semihost_out: Vec<u8>,
+    /// SYS_EXIT code, or an operation for the host (op, arg).
+    pub(crate) semihost_exit: Option<u32>,
+    pub(crate) semihost_request: Option<(u32, u32)>,
     /// Per-core SIO state — DIV and INTERP register files. Phase 3
     /// Stage 3 (LLD V7 §6): moved off `Sio` because each core sees
     /// its own divider and interpolator state. DIV/INTERP MMIO
@@ -387,6 +400,14 @@ impl CortexM33 {
             ppb: Ppb::default(),
             exclusive_address: None,
             did_write_this_quantum: false,
+            watch_on: false,
+            debug_insn_pc: 0,
+            watch: Vec::new(),
+            watch_hits: Vec::new(),
+            semihosting: false,
+            semihost_out: Vec::new(),
+            semihost_exit: None,
+            semihost_request: None,
             sio_local: PerCoreSio::default(),
             decode_cache,
             counters: CoreCounters::default(),
@@ -794,7 +815,147 @@ impl CortexM33 {
         addr >> 28 == 0xD && PerCoreSio::owns_offset(addr & 0xFFF)
     }
 
+    /// ARM semihosting (`BKPT 0xAB`, r0 = operation, r1 = argument).
+    /// Output operations and simple queries are answered here; file
+    /// operations are handed to the debug host (`semihost_request`, the
+    /// core halts until the emulator has the answer in r0). Memory is
+    /// read through the bus without watchpoints. Costs one cycle.
+    #[cold]
+    pub(crate) fn semihost_call<B: CoreBus>(&mut self, bus: &mut B) -> u32 {
+        let op = self.regs.r[0];
+        let arg = self.regs.r[1];
+        let mut rd = |a: u32| bus.read8(a, self.core_id);
+        let r0 = match op {
+            0x03 => {
+                // SYS_WRITEC: r1 points to the character
+                let c = rd(arg);
+                self.semihost_out.push(c);
+                return 1;
+            }
+            0x04 => {
+                // SYS_WRITE0: NUL-terminated string
+                for i in 0..65536u32 {
+                    let c = rd(arg.wrapping_add(i));
+                    if c == 0 {
+                        break;
+                    }
+                    self.semihost_out.push(c);
+                }
+                return 1;
+            }
+            0x05 => {
+                // SYS_WRITE: [handle, buffer, length]; stdout/stderr only,
+                // other handles go to the host
+                let word = |rd: &mut dyn FnMut(u32) -> u8, a: u32| {
+                    u32::from_le_bytes([rd(a), rd(a + 1), rd(a + 2), rd(a + 3)])
+                };
+                let fd = word(&mut rd, arg);
+                if fd == 1 || fd == 2 {
+                    let buf = word(&mut rd, arg + 4);
+                    let len = word(&mut rd, arg + 8);
+                    for i in 0..len {
+                        let c = rd(buf.wrapping_add(i));
+                        self.semihost_out.push(c);
+                    }
+                    0 // bytes not written
+                } else {
+                    return self.semihost_defer(op, arg);
+                }
+            }
+            0x09 => {
+                // SYS_ISTTY: stdin/stdout/stderr are terminals
+                let fd = u32::from_le_bytes([rd(arg), rd(arg + 1), rd(arg + 2), rd(arg + 3)]);
+                if fd <= 2 {
+                    1
+                } else {
+                    return self.semihost_defer(op, arg);
+                }
+            }
+            // SYS_CLOCK needs clk_sys: answered by the emulator
+            0x11 => 0, // SYS_TIME
+            0x13 => 0, // SYS_ERRNO
+            0x16 => {
+                // SYS_HEAPINFO: zeros = "use your own defaults"
+                for i in 0..16 {
+                    bus.write8(arg.wrapping_add(i), 0, self.core_id);
+                }
+                0
+            }
+            0x18 | 0x20 => {
+                // SYS_EXIT / SYS_EXIT_EXTENDED
+                let code = if op == 0x20 || arg & 0xFFFF_0000 == 0 {
+                    u32::from_le_bytes([rd(arg + 4), rd(arg + 5), rd(arg + 6), rd(arg + 7)])
+                } else {
+                    arg
+                };
+                self.semihost_exit = Some(code);
+                self.atomics.set_halted(self.core_id as usize);
+                return 1;
+            }
+            _ => return self.semihost_defer(op, arg),
+        };
+        self.regs.r[0] = r0;
+        1
+    }
+
+    /// Hand a semihosting operation to the host: halt until answered.
+    fn semihost_defer(&mut self, op: u32, arg: u32) -> u32 {
+        self.semihost_request = Some((op, arg));
+        self.atomics.set_halted(self.core_id as usize);
+        1
+    }
+
+    /// Semihosting output, exit or a host request waiting.
+    #[inline]
+    pub(crate) fn semihost_pending(&self) -> bool {
+        !self.semihost_out.is_empty()
+            || self.semihost_exit.is_some()
+            || self.semihost_request.is_some()
+    }
+
+    /// Core number (0 or 1).
+    pub fn core_id(&self) -> u8 {
+        self.core_id
+    }
+
+    /// Record a watched data access (cold path, `watch_on` only).
+    #[cold]
+    fn watch_access(&mut self, addr: u32, width: u8, value: u32, write: bool) {
+        if self.watch.iter().any(|w| w.matches(addr, width, write)) {
+            self.watch_hits.push(crate::debug::WatchHit {
+                core: self.core_id as usize,
+                pc: self.debug_insn_pc,
+                addr,
+                width,
+                value,
+                write,
+            });
+        }
+    }
+
+    /// Debug read of this core's DIV/INTERP registers: `None` if `addr`
+    /// is not one of them, `Some(None)` for reads with side effects.
+    pub(crate) fn sio_local_debug_read32(&mut self, addr: u32) -> Option<Option<u32>> {
+        if !Self::is_sio_local(addr) {
+            return None;
+        }
+        let off = addr & 0xFFF;
+        if matches!(off, 0x070 | 0x074 | 0x094..=0x09C | 0x0D4..=0x0DC) {
+            return Some(None);
+        }
+        Some(Some(self.sio_local.read32(off)))
+    }
+
+    #[inline]
     pub(crate) fn bus_read32<B: CoreBus>(&mut self, addr: u32, bus: &mut B) -> u32 {
+        let v = self.bus_read32_raw(addr, bus);
+        if self.watch_on {
+            self.watch_access(addr, 4, v as u32, false);
+        }
+        v
+    }
+
+    fn bus_read32_raw<B: CoreBus>(&mut self, addr: u32, bus: &mut B) -> u32 {
         self.counters.classify_access(addr, false);
         if addr >> 28 == 0xE && !Bus::is_boot_ram(addr) {
             let val = self.ppb.read32(addr);
@@ -813,7 +974,15 @@ impl CortexM33 {
         }
     }
 
+    #[inline]
     pub(crate) fn bus_write32<B: CoreBus>(&mut self, addr: u32, val: u32, bus: &mut B) {
+        self.bus_write32_raw(addr, val, bus);
+        if self.watch_on {
+            self.watch_access(addr, 4, val as u32, true);
+        }
+    }
+
+    fn bus_write32_raw<B: CoreBus>(&mut self, addr: u32, val: u32, bus: &mut B) {
         self.counters.classify_access(addr, true);
         // Phase 0b.2: any data-side write invalidates a peer core's
         // exclusive monitor. `Emulator::step` snoops this flag after the
@@ -835,7 +1004,16 @@ impl CortexM33 {
         }
     }
 
+    #[inline]
     pub(crate) fn bus_read16<B: CoreBus>(&mut self, addr: u32, bus: &mut B) -> u16 {
+        let v = self.bus_read16_raw(addr, bus);
+        if self.watch_on {
+            self.watch_access(addr, 2, v as u32, false);
+        }
+        v
+    }
+
+    fn bus_read16_raw<B: CoreBus>(&mut self, addr: u32, bus: &mut B) -> u16 {
         self.counters.classify_access(addr, false);
         if addr >> 28 == 0xE && !Bus::is_boot_ram(addr) {
             // ARMv8-M: halfword PPB accesses are UNPREDICTABLE (word-only
@@ -872,7 +1050,15 @@ impl CortexM33 {
         }
     }
 
+    #[inline]
     pub(crate) fn bus_write16<B: CoreBus>(&mut self, addr: u32, val: u16, bus: &mut B) {
+        self.bus_write16_raw(addr, val, bus);
+        if self.watch_on {
+            self.watch_access(addr, 2, val as u32, true);
+        }
+    }
+
+    fn bus_write16_raw<B: CoreBus>(&mut self, addr: u32, val: u16, bus: &mut B) {
         self.counters.classify_access(addr, true);
         // Phase 0b.2: see `bus_write32` for the monitor-invalidation rationale.
         self.did_write_this_quantum = true;
@@ -905,7 +1091,16 @@ impl CortexM33 {
         }
     }
 
+    #[inline]
     pub(crate) fn bus_read8<B: CoreBus>(&mut self, addr: u32, bus: &mut B) -> u8 {
+        let v = self.bus_read8_raw(addr, bus);
+        if self.watch_on {
+            self.watch_access(addr, 1, v as u32, false);
+        }
+        v
+    }
+
+    fn bus_read8_raw<B: CoreBus>(&mut self, addr: u32, bus: &mut B) -> u8 {
         self.counters.classify_access(addr, false);
         if addr >> 28 == 0xE && !Bus::is_boot_ram(addr) {
             // PPB registers are word-access-only; byte reads return 0.
@@ -928,7 +1123,15 @@ impl CortexM33 {
         }
     }
 
+    #[inline]
     pub(crate) fn bus_write8<B: CoreBus>(&mut self, addr: u32, val: u8, bus: &mut B) {
+        self.bus_write8_raw(addr, val, bus);
+        if self.watch_on {
+            self.watch_access(addr, 1, val as u32, true);
+        }
+    }
+
+    fn bus_write8_raw<B: CoreBus>(&mut self, addr: u32, val: u8, bus: &mut B) {
         self.counters.classify_access(addr, true);
         // Phase 0b.2: see `bus_write32` for the monitor-invalidation rationale.
         self.did_write_this_quantum = true;

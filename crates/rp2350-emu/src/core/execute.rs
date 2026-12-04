@@ -850,6 +850,11 @@ impl CortexM33 {
                 if pop_pc { 1 + count + 3 } else { 1 + count }
             }
             0b1110 => {
+                // BKPT 0xAB with semihosting enabled: a host call (see
+                // `crate::debug`); the core goes on unless it exits.
+                if self.semihosting && opcode & 0xFF == 0xAB {
+                    return self.semihost_call(bus);
+                }
                 // BKPT #imm8 — halt the core for debugger inspection.
                 // Matches probe-rs semantics on real silicon (debugger
                 // attached) and the end-of-scenario sentinel that the
