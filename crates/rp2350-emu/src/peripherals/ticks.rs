@@ -119,6 +119,9 @@ impl Domain {
         }
         self.sys_clks = self.sys_clks.saturating_add(cycles);
         let divisor = self.cycles;
+        if self.sys_clks < divisor {
+            return 0; // no edge this time: skip the division
+        }
         let edges = self.sys_clks / divisor;
         self.sys_clks -= edges * divisor;
         self.add_edges(edges);

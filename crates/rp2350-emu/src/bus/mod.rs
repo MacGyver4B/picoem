@@ -1214,7 +1214,19 @@ impl Bus {
     /// V5 does NOT gate this call — the prompt is explicit: "tick
     /// every cycle, unconditionally. A follow-up HLD will add a gate
     /// if `paced_bench_rp2350` regression exceeds the §9.8 threshold."
+    /// One quantum's worth of everything, as the Emulator does it with
+    /// the default `peripheral_quantum`. Kept for the bus-level tests.
+    #[cfg(test)]
     pub(crate) fn tick_peripherals(&mut self, sys_clks: u32) {
+        self.tick_clocked_peripherals(sys_clks);
+        self.tick_watchdog();
+    }
+
+    /// Everything [`Self::tick_peripherals`] advances except the
+    /// watchdog: TICKS, TIMER0/1, MTIME, UART, SPI, I2C, ADC, PWM, POWMAN,
+    /// DMA. `Emulator` may call this less often than every quantum (see
+    /// `EmulatorBuilder::peripheral_quantum`), with the accumulated cycles.
+    pub(crate) fn tick_clocked_peripherals(&mut self, sys_clks: u32) {
         // TICKS runs unconditionally — there is no RESETS bit for the
         // tick generator (it is bus-level plumbing). Advance all six
         // domains; consumers (TIMER0/TIMER1/RISCV-MTIME) drain edges.
@@ -1313,11 +1325,13 @@ impl Bus {
             // loop is skipped. Cheap: 4 bitwise ANDs + atomic stores.
             self.dma.route_irqs(&self.atomics);
         }
+    }
 
-        // WATCHDOG countdown — one cycle per `tick_peripherals` invocation
-        // (HLD V5 §7.D.3). Simplification: not scaled by `sys_clks`; the
-        // granularity matches the paced step-quantum tick loop closely
-        // enough for the LOAD=100 / fire-within-130-cycles test bound.
+    /// WATCHDOG countdown — one cycle per call, i.e. per quantum
+    /// (HLD V5 §7.D.3). Simplification: not scaled by `sys_clks`; the
+    /// granularity matches the paced step-quantum tick loop closely
+    /// enough for the LOAD=100 / fire-within-130-cycles test bound.
+    pub(crate) fn tick_watchdog(&mut self) {
         if self.watchdog.tick() {
             self.set_watchdog_reset();
         }

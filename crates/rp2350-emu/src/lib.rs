@@ -363,6 +363,12 @@ pub struct Emulator {
     /// [`DEFAULT_STEP_QUANTUM`]. Distinct from `Pacer::quantum_cycles`
     /// which drives wall-clock pacing.
     pub step_quantum: u32,
+    /// Cycles between ticks of the clocked bus peripherals (TICKS,
+    /// TIMER0/1, UART, SPI, I2C, ADC, PWM, POWMAN, DMA); 0 = every
+    /// quantum. See [`EmulatorBuilder::peripheral_quantum`].
+    peripheral_quantum: u32,
+    /// Quantum cycles not yet handed to the clocked peripherals.
+    peripheral_backlog: u32,
     /// Execution model chosen at build time; cannot change
     /// post-construction. Dispatch for [`Self::step`] / [`Self::run`] /
     /// [`Self::run_quantum`] branches on this.
@@ -1116,14 +1122,20 @@ impl Emulator {
         }
         self.route_pio_irqs();
         self.update_gpio();
-        // Bus peripherals (TICKS + TIMER0/1 + RISC-V MTIME).
-        // HLD V5 §5.3 / §5.5: tick runs every quantum unconditionally,
-        // no fast-path gate in V5. MTIME ticks are drained from
-        // `TICKS.RISCV` inside `Bus::tick_peripherals` per residual A.2.1
-        // (HLD `2026.04.17 - HLD - Residual A.2.1 MTIME WATCHDOG_TICK Fix.md`).
-        // Drains alarm-match IRQs into both cores' NVIC pending masks
-        // via `assert_irq_shared`.
-        self.bus.tick_peripherals(cycles);
+        // Bus peripherals (TICKS + TIMER0/1 + RISC-V MTIME, UART, SPI,
+        // I2C, ADC, PWM, POWMAN, DMA). HLD V5 §5.3 / §5.5: every quantum
+        // by default; with `peripheral_quantum` the cycles are batched
+        // (PIO and GPIO above stay per quantum). MTIME ticks are drained
+        // from `TICKS.RISCV` per residual A.2.1 (HLD `2026.04.17 - HLD -
+        // Residual A.2.1 MTIME WATCHDOG_TICK Fix.md`). Alarm-match IRQs go
+        // to both cores' NVIC pending masks via `assert_irq_shared`.
+        self.peripheral_backlog += cycles;
+        if self.peripheral_backlog >= self.peripheral_quantum {
+            let n = std::mem::take(&mut self.peripheral_backlog);
+            self.bus.tick_clocked_peripherals(n);
+        }
+        // The watchdog counts one per call, so it stays per quantum.
+        self.bus.tick_watchdog();
     }
 
     /// Route PIO IRQ flags to the NVIC via INT0_INTE / INT1_INTE masks.
@@ -1177,7 +1189,12 @@ impl Emulator {
                     // WFE wake: event flag clears WFE sleep. Consume
                     // (AcqRel swap to false) pairs with `sev_both`'s
                     // Release.
-                    if self.bus.atomics.is_wfe_waiting(i) && self.bus.atomics.event_flag_consume(i)
+                    // Plain load before the swap: a core parked in WFE (core 1
+                    // waiting for multicore_launch) would otherwise cost a
+                    // locked RMW every quantum.
+                    if self.bus.atomics.is_wfe_waiting(i)
+                        && self.bus.atomics.event_flag_load(i)
+                        && self.bus.atomics.event_flag_consume(i)
                     {
                         self.bus.atomics.clear_wfe_waiting(i);
                     }
@@ -1549,6 +1566,7 @@ pub struct EmulatorBuilder {
     package: Package,
     execution: ExecutionModel,
     psram: Option<usize>,
+    peripheral_quantum: u32,
 }
 
 impl EmulatorBuilder {
@@ -1560,6 +1578,7 @@ impl EmulatorBuilder {
             package: Package::default(),
             execution: ExecutionModel::default(),
             psram: None,
+            peripheral_quantum: 0,
         }
     }
 
@@ -1584,6 +1603,22 @@ impl EmulatorBuilder {
         // Clamping at the entry point keeps every downstream caller
         // safe without leaking the constraint into the runtime.
         self.step_quantum = n.max(1);
+        self
+    }
+
+    /// Tick the clocked bus peripherals (TICKS, TIMER0/1, UART, SPI,
+    /// I2C, ADC, PWM, POWMAN, DMA) only every `cycles` cycles, with the
+    /// accumulated count, instead of every quantum. Cores, PIO, GPIO,
+    /// SysTick and the watchdog stay on `step_quantum`. Speeds up the
+    /// Serial runtime when `step_quantum` is small for pin-level timing;
+    /// the price is up to `cycles` sys_clks of extra latency for timer
+    /// alarms and peripheral IRQs (64 at 150 MHz = 0.43 µs, below the
+    /// TIMER's 1 µs resolution). Default 0 = every quantum (unchanged
+    /// behaviour). Clamped to at most 1024; a value below `step_quantum`
+    /// behaves like every quantum. Serial only; the threaded runtime
+    /// ignores it.
+    pub fn peripheral_quantum(mut self, cycles: u32) -> Self {
+        self.peripheral_quantum = cycles.min(1024);
         self
     }
 
@@ -1696,6 +1731,8 @@ impl EmulatorBuilder {
             bus,
             clock: Clock { cycles: 0 },
             step_quantum: self.step_quantum,
+            peripheral_quantum: self.peripheral_quantum,
+            peripheral_backlog: 0,
             execution_model: self.execution,
             #[cfg(all(
                 feature = "threading",

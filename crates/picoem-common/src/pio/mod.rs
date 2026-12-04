@@ -252,6 +252,11 @@ impl PioBlock {
     /// `(INTR_rp2040 & INTE) | INTF`.
     #[inline]
     pub fn int0_ints_rp2040(&self) -> u32 {
+        // INTE = 0 masks the whole raw status: skip computing it (8 FIFO
+        // checks), the result is INTF either way. Called every quantum.
+        if self.int0_inte == 0 {
+            return self.int0_intf;
+        }
         (self.raw_intr_rp2040() & self.int0_inte) | self.int0_intf
     }
 
@@ -259,6 +264,11 @@ impl PioBlock {
     /// `(INTR_rp2040 & INTE) | INTF`.
     #[inline]
     pub fn int1_ints_rp2040(&self) -> u32 {
+        // INTE = 0 masks the whole raw status: skip computing it (8 FIFO
+        // checks), the result is INTF either way. Called every quantum.
+        if self.int1_inte == 0 {
+            return self.int1_intf;
+        }
         (self.raw_intr_rp2040() & self.int1_inte) | self.int1_intf
     }
 
@@ -266,6 +276,11 @@ impl PioBlock {
     /// `(INTR_rp2350 & INTE) | INTF`.
     #[inline]
     pub fn int0_ints_rp2350(&self) -> u32 {
+        // INTE = 0 masks the whole raw status: skip computing it (8 FIFO
+        // checks), the result is INTF either way. Called every quantum.
+        if self.int0_inte == 0 {
+            return self.int0_intf;
+        }
         (self.raw_intr_rp2350() & self.int0_inte) | self.int0_intf
     }
 
@@ -273,6 +288,11 @@ impl PioBlock {
     /// `(INTR_rp2350 & INTE) | INTF`.
     #[inline]
     pub fn int1_ints_rp2350(&self) -> u32 {
+        // INTE = 0 masks the whole raw status: skip computing it (8 FIFO
+        // checks), the result is INTF either way. Called every quantum.
+        if self.int1_inte == 0 {
+            return self.int1_intf;
+        }
         (self.raw_intr_rp2350() & self.int1_inte) | self.int1_intf
     }
 
