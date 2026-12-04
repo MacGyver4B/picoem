@@ -1,6 +1,13 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+/// The RP2350 A4 bootrom (32 KB, version 2.4 — production silicon such
+/// as the Olimex RP2350-PICO2 boards), for [`Emulator::load_bootrom`].
+/// With it, `reset()` starts both cores in the bootrom, which boots a
+/// pico-sdk flash image (IMAGE_DEF block) like silicon does; see
+/// `tests/bootrom_boot.rs`. Same bytes as `roms/rp2350/bootrom-combined.bin`.
+pub const BOOTROM_A4: &[u8] = include_bytes!("../../../roms/rp2350/bootrom-combined.bin");
+
 pub mod bootrom_hooks;
 pub mod bus;
 pub mod core;

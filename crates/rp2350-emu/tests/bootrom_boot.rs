@@ -13,7 +13,7 @@
 //!
 //! Also: the XIP window reads and the TT-family decode, at bus level.
 
-use rp2350_emu::{Config, Emulator, EmulatorBuilder, Package};
+use rp2350_emu::{Config, Emulator, EmulatorBuilder, Package, BOOTROM_A4};
 
 const WATCHDOG_SCRATCH0: u32 = 0x400D_800C;
 const SDK_BOOT_MAGIC: u32 = 0x600D_B007;
@@ -30,7 +30,7 @@ fn booted_emulator(package: Package) -> Emulator {
         .package(package)
         .build()
         .unwrap();
-    emu.load_bootrom(&rom("bootrom-combined.bin"));
+    emu.load_bootrom(BOOTROM_A4);
     emu.load_flash(&rom("sdk_boot.bin"));
     emu.reset();
     emu
@@ -71,6 +71,14 @@ fn boot_to_main(emu: &mut Emulator) {
         "main() not reached after {limit} cycles, core 0 at {:#010x}",
         emu.core(0).regs.pc()
     );
+}
+
+#[test]
+fn bootrom_constant_is_the_rom_file() {
+    assert_eq!(BOOTROM_A4.len(), 32 * 1024);
+    assert_eq!(BOOTROM_A4, &rom("bootrom-combined.bin")[..]);
+    // "Mu", chip 2 (RP2350), version 4 (A4)
+    assert_eq!(&BOOTROM_A4[0x10..0x14], &[b'M', b'u', 2, 4]);
 }
 
 #[test]
