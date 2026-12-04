@@ -32,6 +32,7 @@ pub mod pads_bank0;
 pub mod powman;
 pub mod psm;
 pub mod pwm;
+pub mod qspi_psram;
 pub mod sha256;
 pub mod spi;
 pub mod ticks;

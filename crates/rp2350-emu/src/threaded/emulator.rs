@@ -205,6 +205,9 @@ impl ThreadedEmulator {
             xosc_regs,
             gpio_hi_noise_state,
             qmi_regs,
+            // the threaded runtime has no PSRAM (the builder rejects it)
+            psram: _,
+            qmi_rx: _,
             xip_cache_offset,
             gpio_in,
             gpio_in_hi,

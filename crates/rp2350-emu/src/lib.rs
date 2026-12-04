@@ -45,6 +45,11 @@ pub enum ConfigError {
     /// feature is off, or the host is not one of the supported
     /// platforms (currently x86_64 Windows or Linux only).
     ThreadingUnavailable,
+    /// [`EmulatorBuilder::psram`] with a size other than 2, 4 or 8 MiB.
+    InvalidPsramSize(usize),
+    /// A PSRAM is modelled on the serial bus only; the threaded runtime
+    /// has its own bus without it.
+    PsramNeedsSerial,
 }
 
 impl std::fmt::Display for ConfigError {
@@ -55,6 +60,12 @@ impl std::fmt::Display for ConfigError {
                 "ExecutionModel::Threaded is unavailable (requires x86_64 Windows/Linux \
                  with the `threading` cargo feature enabled)"
             ),
+            ConfigError::InvalidPsramSize(n) => {
+                write!(f, "PSRAM size {n} bytes: only 2, 4 or 8 MiB are modelled")
+            }
+            ConfigError::PsramNeedsSerial => {
+                write!(f, "a PSRAM needs ExecutionModel::Serial")
+            }
         }
     }
 }
@@ -1530,6 +1541,7 @@ pub struct EmulatorBuilder {
     arch: Arch,
     package: Package,
     execution: ExecutionModel,
+    psram: Option<usize>,
 }
 
 impl EmulatorBuilder {
@@ -1540,7 +1552,17 @@ impl EmulatorBuilder {
             arch: Arch::default(),
             package: Package::default(),
             execution: ExecutionModel::default(),
+            psram: None,
         }
+    }
+
+    /// Attach a QSPI PSRAM of `bytes` (2, 4 or 8 MiB) to QMI chip select 1,
+    /// as on the Olimex RP2350-PICO2-XXL (8 MiB).  Firmware finds it with
+    /// the usual direct-mode ID read and uses memory window 1
+    /// (`0x1100_0000` / `0x1500_0000`).  Serial execution only.
+    pub fn psram(mut self, bytes: usize) -> Self {
+        self.psram = Some(bytes);
+        self
     }
 
     /// Override the per-step quantum (default [`DEFAULT_STEP_QUANTUM`]).
@@ -1584,6 +1606,16 @@ impl EmulatorBuilder {
     }
 
     pub fn build(self) -> Result<Emulator, ConfigError> {
+        let psram = match self.psram {
+            None => None,
+            Some(n) => match crate::peripherals::qspi_psram::QspiPsram::new(n) {
+                Some(p) => Some(p),
+                None => return Err(ConfigError::InvalidPsramSize(n)),
+            },
+        };
+        if psram.is_some() && self.execution == ExecutionModel::Threaded {
+            return Err(ConfigError::PsramNeedsSerial);
+        }
         // Threading availability gate — dual-execution HLD V1 §5.2.
         // Reject before building any state so the caller knows early.
         if self.execution == ExecutionModel::Threaded {
@@ -1632,6 +1664,9 @@ impl EmulatorBuilder {
             bus.seed_sys_clk_hz(self.config.sys_clk_hz);
         }
         bus.set_package(self.package);
+        if let Some(p) = psram {
+            bus.attach_psram(p);
+        }
         info!(
             rom_size = memory::ROM_SIZE,
             sram_size = memory::SRAM_SIZE,
@@ -1816,6 +1851,7 @@ mod stage4_lib_residue {
         match res {
             Err(ConfigError::ThreadingUnavailable) => {}
             Ok(_) => panic!("Threaded should fail without `threading` feature"),
+            Err(e) => panic!("unexpected error: {e}"),
         }
     }
 
@@ -1853,6 +1889,7 @@ mod stage4_lib_residue {
         match res {
             Err(ConfigError::ThreadingUnavailable) => {}
             Ok(_) => panic!("Threaded should fail on unsupported platforms"),
+            Err(e) => panic!("unexpected error: {e}"),
         }
     }
 

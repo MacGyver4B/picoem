@@ -402,6 +402,11 @@ pub struct Bus {
     pub(crate) xip_sram: Box<[u8; 16384]>,
     /// QMI register backing store (offsets 0x000..0x06C, 28 words).
     pub(crate) qmi_regs: [u32; 28],
+    /// PSRAM on QMI chip select 1 (memory window M1), if attached.
+    /// `None` keeps the QMI direct-mode stub exactly as before.
+    pub(crate) psram: Option<crate::peripherals::qspi_psram::QspiPsram>,
+    /// QMI direct-mode RX FIFO (4 entries), used while a PSRAM is attached.
+    pub(crate) qmi_rx: std::collections::VecDeque<u16>,
     /// CLK_REF_CTRL register (CLOCKS offset 0x030).
     pub(crate) clk_ref_ctrl: u32,
     /// CLK_SYS_CTRL register (CLOCKS offset 0x060).
@@ -642,6 +647,8 @@ impl Bus {
             boot_ram: Box::new([0u8; 4096]),
             xip_sram: Box::new([0u8; 16384]),
             qmi_regs: [0u32; 28],
+            psram: None,
+            qmi_rx: std::collections::VecDeque::with_capacity(4),
             clk_ref_ctrl: 0,
             clk_sys_ctrl: 0,
             clk_sys_div: 0x0001_0000,
@@ -783,6 +790,47 @@ impl Bus {
             peri_clk_hz = self.clock_tree.peri_clk_hz,
             "clock tree recomputed",
         );
+    }
+
+    // --- PSRAM window M1 (0x11xx_xxxx cached, 0x15.. uncached, 0x1D.. untranslated) ---
+
+    /// Offset into the PSRAM for an address of memory window 1, if a PSRAM
+    /// is attached and the address lies in one of the M1 aliases.
+    #[inline]
+    fn psram_offset(&self, addr: u32) -> Option<u32> {
+        if self.psram.is_none() || Self::is_xip_sram(addr) {
+            return None;
+        }
+        match (addr >> 24) & 0x0F {
+            0x1 | 0x5 | 0xD => Some(addr & 0x00FF_FFFF),
+            _ => None,
+        }
+    }
+
+    /// `XIP_CTRL.WRITABLE_M1`: writes to window 1 are allowed.
+    fn psram_writable(&self) -> bool {
+        const XIP_CTRL_CTRL: u32 = 0x400C_8000;
+        const WRITABLE_M1: u32 = 1 << 11;
+        self.peripheral_regs
+            .get(&XIP_CTRL_CTRL)
+            .copied()
+            .unwrap_or(0)
+            & WRITABLE_M1
+            != 0
+    }
+
+    /// Attach a PSRAM to QMI chip select 1 (see [`crate::peripherals::qspi_psram`]).
+    pub fn attach_psram(&mut self, psram: crate::peripherals::qspi_psram::QspiPsram) {
+        self.psram = Some(psram);
+        self.qmi_rx.clear();
+    }
+
+    pub fn psram(&self) -> Option<&crate::peripherals::qspi_psram::QspiPsram> {
+        self.psram.as_ref()
+    }
+
+    pub fn psram_mut(&mut self) -> Option<&mut crate::peripherals::qspi_psram::QspiPsram> {
+        self.psram.as_mut()
     }
 
     // --- XIP SRAM helpers (0x1C00_0000..0x1C00_3FFF) ---
@@ -1572,6 +1620,10 @@ impl Bus {
                 .memory
                 .xip_read8((addr - 0x1C00_0000) + self.xip_cache_offset),
             0x1 if Self::is_xip_sram(addr) => self.xip_sram_read8(addr),
+            0x1 if self.psram_offset(addr).is_some() => {
+                let off = self.psram_offset(addr).unwrap_or(0);
+                self.psram.as_ref().map_or(0, |p| p.read8(off))
+            }
             0x1 => {
                 if !self.flash_loaded {
                     self.atomics.set_bus_fault(core as usize, addr);
@@ -1770,6 +1822,18 @@ impl Bus {
             0x1 if Self::is_xip_sram(addr) => {
                 self.xip_sram_write8(addr, val);
                 self.invalidate_pc_range(addr, 1);
+            }
+            0x1 if self.psram_offset(addr).is_some() => {
+                // window 1 is writable only with XIP_CTRL.WRITABLE_M1
+                if self.psram_writable() {
+                    let off = self.psram_offset(addr).unwrap_or(0);
+                    if let Some(p) = self.psram.as_mut() {
+                        p.write8(off, val);
+                    }
+                    self.invalidate_pc_range(addr, 1);
+                } else {
+                    self.atomics.set_bus_fault(core as usize, addr);
+                }
             }
             0x2 if offset < SRAM_SIZE as u32 => {
                 let sram_alias = (addr >> 24) & 0x3;
@@ -2335,6 +2399,10 @@ impl Bus {
                 .memory
                 .xip_read16((addr - 0x1C00_0000) + self.xip_cache_offset),
             0x1 if Self::is_xip_sram(addr) => self.xip_sram_read16(addr),
+            0x1 if self.psram_offset(addr).is_some() => {
+                let off = self.psram_offset(addr).unwrap_or(0);
+                self.psram.as_ref().map_or(0, |p| p.read16(off))
+            }
             0x1 => {
                 if !self.flash_loaded {
                     self.atomics.set_bus_fault(core as usize, addr);
@@ -2548,6 +2616,18 @@ impl Bus {
             0x1 if Self::is_xip_sram(addr) => {
                 self.xip_sram_write16(addr, val);
                 self.invalidate_pc_range(addr, 2);
+            }
+            0x1 if self.psram_offset(addr).is_some() => {
+                // window 1 is writable only with XIP_CTRL.WRITABLE_M1
+                if self.psram_writable() {
+                    let off = self.psram_offset(addr).unwrap_or(0);
+                    if let Some(p) = self.psram.as_mut() {
+                        p.write16(off, val);
+                    }
+                    self.invalidate_pc_range(addr, 2);
+                } else {
+                    self.atomics.set_bus_fault(core as usize, addr);
+                }
             }
             0x2 if (offset + 1) < SRAM_SIZE as u32 => {
                 let sram_alias = (addr >> 24) & 0x3;
@@ -3021,6 +3101,10 @@ impl Bus {
                 self.memory.xip_read32(xip_offset)
             }
             0x1 if Self::is_xip_sram(addr) => self.xip_sram_read32(addr),
+            0x1 if self.psram_offset(addr).is_some() => {
+                let off = self.psram_offset(addr).unwrap_or(0);
+                self.psram.as_ref().map_or(0, |p| p.read32(off))
+            }
             0x1 => {
                 if !self.flash_loaded {
                     self.atomics.set_bus_fault(core as usize, addr);
@@ -3162,6 +3246,18 @@ impl Bus {
                 self.xip_sram_write32(addr, val);
                 self.invalidate_pc_range(addr, 4);
             }
+            0x1 if self.psram_offset(addr).is_some() => {
+                // window 1 is writable only with XIP_CTRL.WRITABLE_M1
+                if self.psram_writable() {
+                    let off = self.psram_offset(addr).unwrap_or(0);
+                    if let Some(p) = self.psram.as_mut() {
+                        p.write32(off, val);
+                    }
+                    self.invalidate_pc_range(addr, 4);
+                } else {
+                    self.atomics.set_bus_fault(core as usize, addr);
+                }
+            }
             0x2 if (offset + 3) < SRAM_SIZE as u32 => {
                 let sram_alias = (addr >> 24) & 0x3;
                 if sram_alias == 0 {
@@ -3190,7 +3286,7 @@ impl Bus {
                 } else {
                     match base {
                         0x4002_0000 => self.resets_write(offset, val, alias),
-                        0x400D_0000 => self.qmi_write(offset, val),
+                        0x400D_0000 => self.qmi_write_alias(offset, val, alias),
                         0x4001_0000 => self.clocks_write(offset, val, alias),
                         0x4005_0000 => self.pll_sys_write(offset, val, alias),
                         0x4005_8000 => self.pll_usb_write(offset, val, alias),

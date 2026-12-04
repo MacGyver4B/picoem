@@ -438,7 +438,17 @@ impl Bus {
     }
 
     // --- QMI (0x400D0000) --- QSPI memory interface
-    pub(crate) fn qmi_read(&self, offset: u32) -> u32 {
+    //
+    // Without a PSRAM the QMI is a storage stub (DIRECT_CSR reads with
+    // TXEMPTY/RXEMPTY forced as before).  With a PSRAM attached
+    // (`Bus::attach_psram`) direct mode is modelled: bytes pushed into
+    // DIRECT_TX while chip select 1 is asserted go through the PSRAM, the
+    // answers fill a 4-entry RX FIFO, and the transfer finishes at once
+    // (BUSY never set).
+    pub(crate) fn qmi_read(&mut self, offset: u32) -> u32 {
+        if self.psram.is_some() {
+            return self.qmi_read_direct(offset);
+        }
         match offset {
             // DIRECT_CSR: force TXEMPTY (bit 16) + RXEMPTY (bit 17) always set
             0x000 => self.qmi_regs.first().copied().unwrap_or(0) | (1 << 16) | (1 << 17),
@@ -450,12 +460,110 @@ impl Bus {
     }
 
     pub(crate) fn qmi_write(&mut self, offset: u32, val: u32) {
+        self.qmi_write_alias(offset, val, 0);
+    }
+
+    pub(crate) fn qmi_write_alias(&mut self, offset: u32, val: u32, alias: u32) {
         let idx = (offset >> 2) as usize;
-        if idx < self.qmi_regs.len() {
-            self.qmi_regs[idx] = val;
+        if self.psram.is_none() {
+            // the stub as before: plain storage
+            if idx < self.qmi_regs.len() {
+                self.qmi_regs[idx] = val;
+            }
+            return;
+        }
+        if offset == QMI_DIRECT_TX {
+            // a push into the TX FIFO (aliases make no sense here)
+            self.qmi_direct_tx(val);
+            return;
+        }
+        if offset == QMI_DIRECT_RX || idx >= self.qmi_regs.len() {
+            return;
+        }
+        let old = self.qmi_regs[idx];
+        let new = match alias {
+            1 => old ^ val,
+            2 => old | val,
+            3 => old & !val,
+            _ => val,
+        };
+        if offset == QMI_DIRECT_CSR {
+            let new = new & QMI_CSR_WRITABLE;
+            let cs1_falls = new & QMI_CSR_ASSERT_CS1N != 0 && old & QMI_CSR_ASSERT_CS1N == 0;
+            if let (true, Some(p)) = (cs1_falls, self.psram.as_mut()) {
+                p.select();
+            }
+            if new & QMI_CSR_EN == 0 {
+                self.qmi_rx.clear();
+            }
+            self.qmi_regs[idx] = new;
+        } else {
+            self.qmi_regs[idx] = new;
+        }
+    }
+
+    fn qmi_read_direct(&mut self, offset: u32) -> u32 {
+        match offset {
+            QMI_DIRECT_CSR => {
+                let n = self.qmi_rx.len() as u32;
+                (self.qmi_regs[0] & QMI_CSR_WRITABLE)
+                    | QMI_CSR_TXEMPTY
+                    | if n == 0 { QMI_CSR_RXEMPTY } else { 0 }
+                    | if n >= 4 { QMI_CSR_RXFULL } else { 0 }
+                    | (n.min(7) << 18)
+            }
+            QMI_DIRECT_RX => self.qmi_rx.pop_front().map_or(0, u32::from),
+            _ => {
+                let idx = (offset >> 2) as usize;
+                self.qmi_regs.get(idx).copied().unwrap_or(0)
+            }
+        }
+    }
+
+    fn qmi_direct_tx(&mut self, val: u32) {
+        let csr = self.qmi_regs[0];
+        if csr & QMI_CSR_EN == 0 {
+            return;
+        }
+        let cs1 = csr & (QMI_CSR_ASSERT_CS1N | QMI_CSR_AUTO_CS1N) != 0;
+        let auto_only = csr & QMI_CSR_ASSERT_CS1N == 0;
+        // DWIDTH: 16 bits, most significant byte first
+        let wide = val & QMI_TX_DWIDTH != 0;
+        let pair = [(val >> 8) as u8, val as u8];
+        let bytes: &[u8] = if wide { &pair } else { &pair[1..] };
+        let mut rx: u16 = 0;
+        if let Some(p) = self.psram.as_mut() {
+            if cs1 && auto_only {
+                // AUTO_CS1N: chip select only around this transfer
+                p.select();
+            }
+            for &b in bytes {
+                let r = if cs1 { p.transfer(b) } else { 0 };
+                rx = (rx << 8) | u16::from(r);
+            }
+        }
+        if val & QMI_TX_NOPUSH == 0 {
+            if self.qmi_rx.len() >= 4 {
+                self.qmi_rx.pop_front();
+            }
+            self.qmi_rx.push_back(rx);
         }
     }
 }
+
+const QMI_DIRECT_CSR: u32 = 0x000;
+const QMI_DIRECT_TX: u32 = 0x004;
+const QMI_DIRECT_RX: u32 = 0x008;
+const QMI_CSR_EN: u32 = 1 << 0;
+const QMI_CSR_ASSERT_CS1N: u32 = 1 << 3;
+const QMI_CSR_AUTO_CS1N: u32 = 1 << 7;
+const QMI_CSR_TXEMPTY: u32 = 1 << 11;
+const QMI_CSR_RXEMPTY: u32 = 1 << 16;
+const QMI_CSR_RXFULL: u32 = 1 << 17;
+/// EN, ASSERT_CS0N/CS1N, AUTO_CS0N/CS1N, CLKDIV, RXDELAY
+const QMI_CSR_WRITABLE: u32 = 0xFFC0_00CD;
+const QMI_TX_DWIDTH: u32 = 1 << 18;
+const QMI_TX_NOPUSH: u32 = 1 << 20;
 
 #[cfg(test)]
 mod tests {
