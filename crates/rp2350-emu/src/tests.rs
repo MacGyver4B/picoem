@@ -28531,16 +28531,17 @@ mod stage3_timer_misc_residue {
         io_bank0::IoBank0Regs::new()
     }
 
-    /// INTR write via BITCLR alias clears named bits in storage. Confirms
-    /// the section=0 arm in `write32`.
+    /// INTR: EDGE bits are write-1-to-clear (plain and SET alias), the
+    /// BITCLR alias writes nothing, LEVEL bits are read-only.
     #[test]
     fn io_bank0_intr_write_alias_bitclr() {
         let mut b = new_io_bank0();
-        // Plain-write INTR group 0 to 0xFF.
-        b.write32(0x230, 0xFF, 0);
-        // BITCLR alias — clear the low 4 bits.
-        b.write32(0x230, 0x0F, 3);
-        assert_eq!(b.read32(0x230), 0xF0);
+        b.update_input(1); // GPIO 0 rises
+        assert_eq!(b.read32(0x230), 0x1111_1110 | 0xA);
+        b.write32(0x230, 0x08, 3); // BITCLR alias: no effect on W1C
+        assert_eq!(b.read32(0x230) & 0xF, 0xA);
+        b.write32(0x230, 0x0F, 2); // SET alias writes ones: clears EDGE_HIGH
+        assert_eq!(b.read32(0x230) & 0xF, 0x2, "LEVEL_HIGH stays");
     }
 
     /// PROC1 INTS read derives `(intr | proc1_intf) & proc1_inte`.
@@ -28555,11 +28556,12 @@ mod stage3_timer_misc_residue {
     #[test]
     fn io_bank0_proc1_ints_derived() {
         let mut b = new_io_bank0();
-        b.write32(0x230, 0xF, 0); // INTR group 0
+        b.update_input(1);
+        b.update_input(0); // GPIO 0: LEVEL_LOW, EDGE_LOW, EDGE_HIGH = 0xD
         let proc1_inte = 0x290u32;
         let proc1_ints = 0x2C0u32;
         b.write32(proc1_inte, 0xC, 0);
-        // INTS = (INTR | INTF) & INTE = (0xF | 0) & 0xC = 0xC.
+        // INTS = (INTR | INTF) & INTE = (0xD | 0) & 0xC = 0xC.
         assert_eq!(b.read32(proc1_ints), 0xC);
         // Writing PROC1_INTS is read-only (section 6 in write match).
         b.write32(proc1_ints, 0xFFFF_FFFF, 0);
@@ -28580,7 +28582,8 @@ mod stage3_timer_misc_residue {
         let dwake_inte = 0x2D8u32;
         let dwake_intf = 0x2F0u32;
         let dwake_ints = 0x308u32;
-        b.write32(0x230, 0xF0, 0); // INTR group 0 = 0xF0
+        b.update_input(2);
+        b.update_input(0); // GPIO 1: both edges latched (0xC0)
         b.write32(dwake_inte, 0xC0, 0);
         b.write32(dwake_intf, 0x00, 0);
         // INTS = (0xF0 | 0) & 0xC0 = 0xC0.

@@ -12,6 +12,17 @@
 //! * IRQs route through [`crate::Bus::assert_irq_shared`] — UART is a
 //!   shared peripheral line on RP2350, not core-local.
 //!
+//! # Host side (`Emulator::uart_take_output` / `Emulator::uart_send`)
+//!
+//! Bytes leaving the TX shift register (UARTEN+TXE, not loopback) are
+//! captured for the application (up to [`UART_CAPTURE_MAX`], oldest
+//! dropped). Bytes the application sends arrive in the RX FIFO at the
+//! programmed baud rate while UARTEN+RXE; a full RX FIFO holds them back
+//! (the host behaves like a flow-controlled sender, no overrun). RX
+//! interrupts: RXRIS at the IFLS.RXIFLSEL level, RTRIS after 32 bit times
+//! without new data while the FIFO is non-empty (cleared when it empties).
+//! The UART pins and FUNCSEL are not involved.
+//!
 //! # Register map (offsets relative to `UART0_BASE`)
 //!
 //! | Offset  | Name             | Access | Notes                                       |
@@ -129,6 +140,9 @@ const UART_INT_MASK: u32 = UART_INT_CTS
     | UART_INT_BE
     | UART_INT_OE;
 
+/// Captured TX bytes kept for the host before the oldest are dropped.
+pub const UART_CAPTURE_MAX: usize = 1 << 20;
+
 /// FIFO depth (both TX and RX) when `UARTLCR_H.FEN=1`.
 pub const UART_FIFO_DEPTH: usize = 16;
 
@@ -162,6 +176,13 @@ pub struct UartRegs {
     dreq_tx: u8,
     /// DREQ index for RX FIFO not-empty.
     dreq_rx: u8,
+    /// TX bytes captured for the host.
+    tx_out: VecDeque<u8>,
+    /// Host bytes waiting to be received.
+    rx_in: VecDeque<u8>,
+    /// Sysclks toward the next received byte / since the last one.
+    rx_cycle_accum: u64,
+    rx_idle: u64,
 }
 
 impl UartRegs {
@@ -187,15 +208,71 @@ impl UartRegs {
             nvic_irq,
             dreq_tx,
             dreq_rx,
+            tx_out: VecDeque::new(),
+            rx_in: VecDeque::new(),
+            rx_cycle_accum: 0,
+            rx_idle: 0,
         }
     }
 
-    /// Reset every field to post-init defaults.
+    /// Reset every field to post-init defaults. Captured output and
+    /// pending host input are kept (they belong to the host side).
     pub fn reset(&mut self) {
         let irq = self.nvic_irq;
         let dtx = self.dreq_tx;
         let drx = self.dreq_rx;
+        let tx_out = std::mem::take(&mut self.tx_out);
+        let rx_in = std::mem::take(&mut self.rx_in);
         *self = Self::new(irq, dtx, drx);
+        self.tx_out = tx_out;
+        self.rx_in = rx_in;
+    }
+
+    /// Drain the bytes transmitted so far.
+    pub fn take_output(&mut self) -> Vec<u8> {
+        self.tx_out.drain(..).collect()
+    }
+
+    /// Queue bytes for reception (delivered at the baud rate).
+    pub fn send(&mut self, bytes: &[u8]) {
+        self.rx_in.extend(bytes.iter().copied());
+    }
+
+    /// Host bytes not yet in the RX FIFO.
+    pub fn pending_input(&self) -> usize {
+        self.rx_in.len()
+    }
+
+    /// RX-enabled state: UARTEN && RXE.
+    #[inline]
+    fn is_rx_enabled(&self) -> bool {
+        self.is_enabled() && (self.cr & UARTCR_RXE) != 0
+    }
+
+    /// `UARTIFLS.RXIFLSEL` (bits [5:3]) as a FIFO level.
+    fn rx_fill_threshold(&self) -> usize {
+        let cap = UART_FIFO_DEPTH;
+        match (self.ifls >> 3) & 0x7 {
+            0 => cap / 8,
+            1 => cap / 4,
+            2 => cap / 2,
+            3 => (cap * 3) / 4,
+            4 => (cap * 7) / 8,
+            _ => cap / 2,
+        }
+    }
+
+    fn refresh_rx_interrupt(&mut self) {
+        let lvl = self.rx_fifo.len();
+        if lvl >= self.rx_fill_threshold().max(1) {
+            self.ris |= UART_INT_RX;
+        } else {
+            self.ris &= !UART_INT_RX;
+        }
+        if lvl == 0 {
+            self.ris &= !UART_INT_RT;
+            self.rx_idle = 0;
+        }
     }
 
     /// DREQ index for TX FIFO (consumed by the DMA matrix).
@@ -213,7 +290,7 @@ impl UartRegs {
     /// True iff the UART has no outstanding work (TX FIFO drained, RX
     /// FIFO empty, no latched RIS bit).
     pub fn is_idle(&self) -> bool {
-        self.tx_fifo.is_empty() && self.rx_fifo.is_empty() && self.ris == 0
+        self.tx_fifo.is_empty() && self.rx_fifo.is_empty() && self.ris == 0 && self.rx_in.is_empty()
     }
 
     /// DREQ: TX FIFO has room and the UART is enabled. Consumed by the
@@ -458,7 +535,10 @@ impl UartRegs {
     /// Read UARTDR. If the RX FIFO has data, pop the head byte;
     /// otherwise return 0.
     fn read_dr(&mut self) -> u8 {
-        self.rx_fifo.pop_front().unwrap_or(0)
+        let b = self.rx_fifo.pop_front().unwrap_or(0);
+        self.rx_idle = 0;
+        self.refresh_rx_interrupt();
+        b
     }
 
     /// Push a byte into the TX FIFO. If the UART is disabled or
@@ -489,7 +569,17 @@ impl UartRegs {
 
     /// Advance the UART by `cycles` system-clock cycles.
     pub fn tick(&mut self, cycles: u32, clock_tree: &ClockTree, irqs: &mut u64) {
-        if cycles == 0 || !self.is_tx_enabled() || self.tx_fifo.is_empty() {
+        if cycles == 0 {
+            return;
+        }
+        let rx_work = self.is_rx_enabled()
+            && (!self.rx_in.is_empty()
+                || (!self.rx_fifo.is_empty() && self.ris & UART_INT_RT == 0));
+        if rx_work {
+            self.tick_rx(cycles, clock_tree);
+            self.route_irq(irqs);
+        }
+        if !self.is_tx_enabled() || self.tx_fifo.is_empty() {
             return;
         }
         let sysclks_per_byte = self.sysclks_per_byte(clock_tree);
@@ -503,12 +593,53 @@ impl UartRegs {
         while self.tx_cycle_accum >= sysclks_per_byte && !self.tx_fifo.is_empty() {
             self.tx_cycle_accum -= sysclks_per_byte;
             let byte = self.tx_fifo.pop_front().unwrap();
-            if loopback && self.rx_fifo.len() < rx_cap {
-                self.rx_fifo.push_back(byte);
+            if loopback {
+                if self.rx_fifo.len() < rx_cap {
+                    self.rx_fifo.push_back(byte);
+                }
+            } else {
+                if self.tx_out.len() >= UART_CAPTURE_MAX {
+                    self.tx_out.pop_front();
+                }
+                self.tx_out.push_back(byte);
             }
         }
         self.refresh_tx_interrupt();
         self.route_irq(irqs);
+    }
+}
+
+impl UartRegs {
+    /// Receive host bytes at the baud rate; receive-timeout tracking.
+    fn tick_rx(&mut self, cycles: u32, clock_tree: &ClockTree) {
+        let spb = self.sysclks_per_byte(clock_tree);
+        if spb == u64::MAX {
+            return;
+        }
+        let cap = self.tx_capacity(); // same depth rule for RX
+        if self.rx_in.is_empty() {
+            self.rx_cycle_accum = 0;
+        } else {
+            self.rx_cycle_accum = self.rx_cycle_accum.saturating_add(cycles as u64);
+            while self.rx_cycle_accum >= spb && !self.rx_in.is_empty() && self.rx_fifo.len() < cap {
+                self.rx_cycle_accum -= spb;
+                let b = self.rx_in.pop_front().unwrap();
+                self.rx_fifo.push_back(b);
+                self.rx_idle = 0;
+            }
+            if self.rx_fifo.len() >= cap {
+                // flow control: wait for room, then one byte-time later
+                self.rx_cycle_accum = self.rx_cycle_accum.min(spb);
+            }
+        }
+        if !self.rx_fifo.is_empty() && self.ris & UART_INT_RT == 0 {
+            self.rx_idle = self.rx_idle.saturating_add(cycles as u64);
+            // 32 bit periods = 3.2 frames of 10 bits
+            if self.rx_idle >= spb.saturating_mul(32) / 10 {
+                self.ris |= UART_INT_RT;
+            }
+        }
+        self.refresh_rx_interrupt();
     }
 }
 

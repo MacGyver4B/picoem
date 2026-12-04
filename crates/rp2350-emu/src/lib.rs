@@ -1262,6 +1262,18 @@ impl Emulator {
                 }
             }
         }
+        // GPIO interrupts: edges/levels of the input SIO sees.
+        let input = self.bus.gpio_in.load(Ordering::Relaxed) as u64
+            | (self.bus.gpio_in_hi.load(Ordering::Relaxed) as u64 & 0xFFFF) << 32;
+        self.bus.io_bank0.update_input(input);
+        let lines = self.bus.io_bank0.irq_lines();
+        for (core, &on) in lines.iter().enumerate() {
+            if on {
+                self.bus
+                    .atomics
+                    .assert_irq(core, crate::irq::IRQ_IO_IRQ_BANK0);
+            }
+        }
     }
 
     /// `update_gpio` without the pad model: SIO and PIO outputs merged
@@ -1438,6 +1450,22 @@ impl Emulator {
         } else {
             self.bus.memory.peek32(addr)
         }
+    }
+
+    /// Bytes UART0 (`index` 0) or UART1 (`index` 1) has transmitted since
+    /// the last call (at the baud rate, as they leave the shift register;
+    /// see `peripherals::uart`). Serial only.
+    pub fn uart_take_output(&mut self, index: usize) -> Vec<u8> {
+        self.assert_not_placeholder();
+        self.bus.uart[index & 1].take_output()
+    }
+
+    /// Queue `bytes` for reception on UART0/UART1; they enter the RX FIFO
+    /// at the programmed baud rate while the UART receiver is enabled
+    /// (held back while the FIFO is full). Serial only.
+    pub fn uart_send(&mut self, index: usize, bytes: &[u8]) {
+        self.assert_not_placeholder();
+        self.bus.uart[index & 1].send(bytes);
     }
 
     /// Attach an off-chip SPI device to SPI0 (`index` 0) or SPI1 (`index`

@@ -37,6 +37,27 @@ Still open, none of them needed by the test image:
    seeded pass (silicon faults); `rcp_random_byte` is a xorshift, not the
    delay PRNG; no random delays.
 
+## GPIO interrupts and UART host I/O — remaining gaps (2026-12-04, rp2350b-fixes)
+
+IO_BANK0 now raises `IO_IRQ_BANK0` per core from LEVEL_LOW/HIGH (live)
+and EDGE_LOW/HIGH (latched, W1C) through PROCn_INTE/INTF/INTS and
+IRQOVER (`tests/gpio_irq.rs` with `roms/rp2350/sdk_gpio_irq`). UARTs
+capture transmitted bytes for the host (`Emulator::uart_take_output`) and
+receive host bytes at the baud rate (`Emulator::uart_send`) with RX level
+and receive-timeout interrupts (`tests/uart_io.rs` with
+`roms/rp2350/sdk_uart`).
+
+Still open:
+
+1. GPIO IRQ: no input synchroniser delay, no `IO_IRQ_BANK0_NS`, no dormant
+   wake, no QSPI bank (`IO_IRQ_QSPI`); the line is re-asserted every step
+   while active (same as PIO IRQs), so a handler that clears late can be
+   entered once more. Threaded runtime: not wired.
+2. UART: FIFOs are 16 deep (RP2350: 32); no framing/parity/break errors,
+   no modem lines (CTS/RTS flow control), host input never overruns (held
+   back while the RX FIFO is full); UART pins/FUNCSEL are not involved;
+   word length/stop bits do not change the byte time (always 10 bits).
+
 ## SPI devices and SD card — remaining gaps (2026-12-04, rp2350b-fixes)
 
 `Emulator::spi_attach_device(index, cs_pin, device)` hangs a
