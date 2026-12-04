@@ -65,6 +65,17 @@ Still open:
    `ebreak` semihosting is not modelled.
 4. Threaded runtime: no breakpoints, watchpoints or semihosting delivery.
 5. No gdbserver yet (planned on top of `DebugCtx`/`debug_break_*`).
+6. Pin capture (`Emulator::debug_pin_trace`, 2026-12-05): PIO-driven
+   changes are timed to the PIO cycle, SIO and external changes to the
+   pin update (start/end of each quantum) — that is when the model applies
+   them, not the cycle of the CPU's store; use a small `step_quantum` for
+   finer SIO timing. Glitches shorter than a quantum on PIO pins are
+   captured but (as before) not seen by GPIO interrupts or PIO inputs,
+   which sample once per quantum. Side-set changes are attributed to the
+   SM whose side-set covers the pin. Other peripheral functions (UART,
+   SPI, PWM) drive no pins and therefore never appear. With a mask set the
+   PIO runs cycle by cycle: ~40 % slower on the petSD2 image; no cost
+   without a mask. Threaded runtime: not supported.
 
 ## GPIO interrupts and UART host I/O — remaining gaps (2026-12-04, rp2350b-fixes)
 

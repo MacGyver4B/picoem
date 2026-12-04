@@ -23,6 +23,15 @@
 //!   [`DebugHost::semihost_call`]. Without semihosting, `BKPT` halts the
 //!   core as before.
 //!
+//! * **Pin capture** ([`Emulator::debug_pin_trace`]): a logic analyser
+//!   on a GPIO mask. Every level change reaches [`DebugHost::pin_change`]
+//!   (or [`Emulator::debug_take_pin_changes`] without a host) with the
+//!   cycle, the masked levels before/after and the cause (SIO, PIOn/SMm,
+//!   external stimulus, pad). PIO-driven changes are timed to the PIO
+//!   cycle; SIO and external changes to the update point of the pins
+//!   (each quantum, as in the model). Capturing changes nothing: the PIO
+//!   still steps cycle by cycle, pins are evaluated read-only in between.
+//!
 //! Callbacks run synchronously between instructions: no emulated cycle
 //! passes, peripherals do not tick. Through [`DebugCtx`] the host reads
 //! and writes registers and memory without side effects on peripherals
@@ -32,6 +41,8 @@
 //! Cost: with no breakpoint, watchpoint or host the quantum loop is the
 //! unchanged fast path; data accesses check one flag per core.
 //!
+//! [`Emulator::debug_pin_trace`]: crate::Emulator::debug_pin_trace
+//! [`Emulator::debug_take_pin_changes`]: crate::Emulator::debug_take_pin_changes
 //! [`Emulator::debug_break_add`]: crate::Emulator::debug_break_add
 //! [`Emulator::debug_watch_add`]: crate::Emulator::debug_watch_add
 //! [`Emulator::semihost_take_output`]: crate::Emulator::semihost_take_output
@@ -81,6 +92,33 @@ pub struct WatchHit {
     pub write: bool,
 }
 
+/// Who changed a pin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PinCause {
+    /// SIO GPIO output / output enable (CPU).
+    Sio,
+    /// A PIO state machine (block 0..2, SM 0..3): SET/OUT/MOV or side-set.
+    Pio { block: u8, sm: u8 },
+    /// External stimulus (`gpio_external_*`, e.g. psd2sim's inputs).
+    External,
+    /// No driver: pull-up/-down, bus keeper, isolation, function change.
+    Pad,
+}
+
+/// One pin-level change (all pins changed by the same cause at the same
+/// cycle).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinChange {
+    /// Master cycle at which the new level applies.
+    pub cycle: u64,
+    /// The pins that changed (bit n = GPIO n).
+    pub pins: u64,
+    /// Levels of the traced pins before and after (bit n = GPIO n).
+    pub before: u64,
+    pub after: u64,
+    pub cause: PinCause,
+}
+
 /// Why the last `run()`/`step()` stopped early.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopReason {
@@ -112,6 +150,8 @@ pub trait DebugHost {
     }
     /// Text from SYS_WRITEC / SYS_WRITE0 / SYS_WRITE (fd 1 or 2).
     fn semihost_output(&mut self, _core: usize, _text: &[u8]) {}
+    /// A traced pin changed (see [`crate::Emulator::debug_pin_trace`]).
+    fn pin_change(&mut self, _change: &PinChange) {}
     /// Any other semihosting operation (`op` = r0, `arg` = r1, a pointer
     /// to the parameter block for most operations). Return the value for
     /// r0; `None` answers -1 (unsupported). `ctx.halt()` stops `run()`.
@@ -162,6 +202,14 @@ pub(crate) struct DebugState {
     pub resume_target: Option<u64>,
     /// Semihosting output collected without a host.
     pub semihost_out: Vec<u8>,
+    /// Pin capture: traced GPIOs (0 = off), last reported levels, and the
+    /// SIO drive applied at the last pin update (mid-quantum previews use
+    /// it, since SIO writes reach the pins only at that update).
+    pub pin_mask: u64,
+    pub pin_last: u64,
+    pub pin_sio: (u64, u64),
+    /// Pin changes collected without a host.
+    pub pin_changes: Vec<PinChange>,
 }
 
 impl DebugState {

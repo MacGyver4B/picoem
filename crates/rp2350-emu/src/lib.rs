@@ -1152,10 +1152,37 @@ impl Emulator {
         // PIO inert while its reset line is asserted. RESET_PIO0..2 are
         // contiguous (11, 12, 13), so `RESET_PIO0 + i` gives the bit
         // for `pio[i]`.
-        for (i, pio) in self.bus.pio.iter_mut().enumerate() {
-            let bit = crate::bus::RESET_PIO0 + i as u8;
-            if (resets & (1u32 << bit)) == 0 {
-                pio.step_n_with_pins(cycles, gpio_pins);
+        if self.debug.pin_mask != 0 {
+            // Pin capture: the same per-cycle PIO steps, with a read-only
+            // look at the pins after each cycle.
+            // Within the quantum only PIO outputs can move the pins, so
+            // the pins are re-evaluated only when a PIO output changed.
+            let start = self.clock.cycles - cycles as u64;
+            for c in 0..cycles {
+                let mut moved = false;
+                for (i, pio) in self.bus.pio.iter_mut().enumerate() {
+                    let bit = crate::bus::RESET_PIO0 + i as u8;
+                    if (resets & (1u32 << bit)) == 0 {
+                        let before = (pio.pad_out, pio.pad_oe);
+                        pio.step_n_with_pins(1, gpio_pins);
+                        moved |= before != (pio.pad_out, pio.pad_oe);
+                    }
+                }
+                if !moved {
+                    continue;
+                }
+                let levels = self.preview_levels();
+                if (levels ^ self.debug.pin_last) & self.debug.pin_mask != 0 {
+                    let sio_oe = self.debug.pin_sio.1;
+                    self.pin_trace_emit(levels, start + c as u64 + 1, sio_oe);
+                }
+            }
+        } else {
+            for (i, pio) in self.bus.pio.iter_mut().enumerate() {
+                let bit = crate::bus::RESET_PIO0 + i as u8;
+                if (resets & (1u32 << bit)) == 0 {
+                    pio.step_n_with_pins(cycles, gpio_pins);
+                }
             }
         }
         self.route_pio_irqs();
@@ -1305,6 +1332,152 @@ impl Emulator {
                 self.bus
                     .atomics
                     .assert_irq(core, crate::irq::IRQ_IO_IRQ_BANK0);
+            }
+        }
+        if self.debug.pin_mask != 0 {
+            self.debug.pin_sio = self.sio_drive();
+            let levels = self.pin_levels();
+            let sio_oe = self.debug.pin_sio.1;
+            self.pin_trace_emit(levels, self.clock.cycles, sio_oe);
+        }
+    }
+
+    /// SIO GPIO output value / enable (bit n = GPIO n).
+    fn sio_drive(&self) -> (u64, u64) {
+        let s = &self.bus.sio;
+        (
+            s.gpio_out as u64 | ((s.gpio_hi_out as u64 & 0xFFFF) << 32),
+            s.gpio_oe as u64 | ((s.gpio_hi_oe as u64 & 0xFFFF) << 32),
+        )
+    }
+
+    /// PIO block `k` output value / enable on physical pins.
+    fn pio_drive(&self, k: usize) -> (u64, u64) {
+        let pio = &self.bus.pio[k];
+        let (lo, hi) = pio.local_to_physical_pins(pio.pad_out);
+        let (elo, ehi) = pio.local_to_physical_pins(pio.pad_oe);
+        (
+            lo as u64 | ((hi as u64) << 32),
+            elo as u64 | ((ehi as u64) << 32),
+        )
+    }
+
+    /// Pin levels as the next pin update would compute them from the
+    /// current PIO outputs and the SIO drive of the last update — read
+    /// only (pin capture between PIO cycles).
+    fn preview_levels(&self) -> u64 {
+        let (sio_out, sio_oe) = self.debug.pin_sio;
+        let ext_mask =
+            self.bus.gpio_external_mask as u64 | ((self.bus.gpio_external_mask_hi as u64) << 32);
+        let ext_val = self.bus.gpio_external_in.load(Ordering::Relaxed) as u64
+            | ((self.bus.gpio_external_in_hi.load(Ordering::Relaxed) as u64) << 32);
+        if self.bus.pad_model {
+            use crate::peripherals::pad_model::{PadInputs, evaluate};
+            let mut inputs = PadInputs {
+                out: [sio_out, 0, 0, 0],
+                oe: [sio_oe, 0, 0, 0],
+                ext_mask,
+                ext_val,
+            };
+            for k in 0..3 {
+                let (o, e) = self.pio_drive(k);
+                inputs.out[k + 1] = o;
+                inputs.oe[k + 1] = e;
+            }
+            let mut st = self.bus.pad_state;
+            evaluate(&self.bus.pad_masks, &mut st, &inputs);
+            st.level
+        } else {
+            let mut out = sio_out & sio_oe & 0xFFFF_FFFF_FFFF;
+            for k in 0..3 {
+                let (o, e) = self.pio_drive(k);
+                out = (out & !e) | (o & e);
+            }
+            (out & !ext_mask) | (ext_val & ext_mask)
+        }
+    }
+
+    /// Who drives GPIO `pin` now (pin capture).
+    fn pin_cause(&self, pin: u32, sio_oe: u64) -> debug::PinCause {
+        use debug::PinCause;
+        let bit = 1u64 << pin;
+        let ext_mask =
+            self.bus.gpio_external_mask as u64 | ((self.bus.gpio_external_mask_hi as u64) << 32);
+        if ext_mask & bit != 0 {
+            return PinCause::External;
+        }
+        let pio_cause = |k: usize| {
+            let pio = &self.bus.pio[k];
+            let local = (pin.wrapping_sub(pio.gpio_base() as u32)) & 31;
+            PinCause::Pio {
+                block: k as u8,
+                sm: pio.pin_writer[local as usize],
+            }
+        };
+        if self.bus.pad_model {
+            let m = &self.bus.pad_masks;
+            if (m.od | m.iso) & bit != 0 {
+                return PinCause::Pad;
+            }
+            if m.sel[0] & bit != 0 && sio_oe & bit != 0 {
+                return PinCause::Sio;
+            }
+            for k in 0..3 {
+                if m.sel[k + 1] & bit != 0 && self.pio_drive(k).1 & bit != 0 {
+                    return pio_cause(k);
+                }
+            }
+            PinCause::Pad
+        } else {
+            for k in (0..3).rev() {
+                if self.pio_drive(k).1 & bit != 0 {
+                    return pio_cause(k);
+                }
+            }
+            if sio_oe & bit != 0 {
+                PinCause::Sio
+            } else {
+                PinCause::Pad
+            }
+        }
+    }
+
+    /// Report the traced pins that differ from the last report.
+    #[cold]
+    fn pin_trace_emit(&mut self, levels: u64, cycle: u64, sio_oe: u64) {
+        let mask = self.debug.pin_mask;
+        let before = self.debug.pin_last;
+        let after = levels & mask;
+        let mut changed = (before ^ after) & mask;
+        if changed == 0 {
+            return;
+        }
+        let mut groups: Vec<(debug::PinCause, u64)> = Vec::new();
+        while changed != 0 {
+            let b = changed.trailing_zeros();
+            changed &= changed - 1;
+            let cause = self.pin_cause(b, sio_oe);
+            match groups.iter_mut().find(|g| g.0 == cause) {
+                Some(g) => g.1 |= 1 << b,
+                None => groups.push((cause, 1 << b)),
+            }
+        }
+        self.debug.pin_last = after;
+        for (cause, pins) in groups {
+            let ev = debug::PinChange {
+                cycle,
+                pins,
+                before,
+                after,
+                cause,
+            };
+            match self.debug.host.as_mut() {
+                Some(h) => h.pin_change(&ev),
+                None => {
+                    if self.debug.pin_changes.len() < (1 << 20) {
+                        self.debug.pin_changes.push(ev);
+                    }
+                }
             }
         }
     }
@@ -1538,6 +1711,28 @@ impl Emulator {
     /// call).
     pub fn debug_take_stop(&mut self) -> Option<debug::StopReason> {
         self.debug.stop.take()
+    }
+
+    /// Pin capture (logic analyser) on the GPIOs in `mask` (bit n =
+    /// GPIO n; 0 = off). Every level change is reported to
+    /// [`debug::DebugHost::pin_change`] (or collected for
+    /// [`Self::debug_take_pin_changes`]) with cycle, levels before/after
+    /// and cause, without spending emulated time; see [`debug`].
+    /// "Level" is what `gpio_read_all` reports (the pad with
+    /// `pad_model`). The current levels are the starting point.
+    pub fn debug_pin_trace(&mut self, mask: u64) {
+        let mask = mask & 0xFFFF_FFFF_FFFF;
+        self.debug.pin_mask = mask;
+        self.debug.pin_sio = self.sio_drive();
+        self.debug.pin_last = self.pin_levels() & mask;
+        for pio in self.bus.pio.iter_mut() {
+            pio.track_pin_writers = mask != 0;
+        }
+    }
+
+    /// Pin changes collected while no debug host is installed.
+    pub fn debug_take_pin_changes(&mut self) -> Vec<debug::PinChange> {
+        std::mem::take(&mut self.debug.pin_changes)
     }
 
     /// Semihosting text collected while no debug host is installed.

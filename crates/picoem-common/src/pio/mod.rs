@@ -39,6 +39,13 @@ pub struct PioBlock {
     /// Placed next to `sm_enabled_mask` so both fast-path flags share
     /// the same cache line as `shared_pin_values`/`shared_pin_dirs`.
     pub(crate) any_sideset_programmed: bool,
+    /// Pin capture (logic analyser): when set, [`Self::pin_writer`]
+    /// records which SM last changed each local pin (value or direction,
+    /// via SET/OUT/MOV or side-set). Off = no cost.
+    pub track_pin_writers: bool,
+    /// Last SM (0..3) that changed local pin n; valid while
+    /// `track_pin_writers` is set.
+    pub pin_writer: [u8; 32],
     /// IRQ0_INTE — 16-bit interrupt enable mask for NVIC line 0.
     /// Bits [15:8] = SM7..SM0 IRQ flags, [7:4] = SM3..SM0 TXNFULL,
     /// [3:0] = SM3..SM0 RXNEMPTY. RP2350 datasheet offset 0x170.
@@ -108,6 +115,8 @@ impl PioBlock {
             pad_oe: 0,
             sm_enabled_mask: 0,
             any_sideset_programmed: false,
+            track_pin_writers: false,
+            pin_writer: [0; 32],
             int0_inte: 0,
             int0_intf: 0,
             int1_inte: 0,
@@ -376,6 +385,10 @@ impl PioBlock {
             return;
         }
         let gpio_in = self.local_gpio_window(gpio_pins);
+        if self.track_pin_writers {
+            self.step_tracked(gpio_in);
+            return;
+        }
         for i in 0..4 {
             if self.sm[i].clock_tick() {
                 self.sm[i].execute_cycle(
@@ -388,6 +401,49 @@ impl PioBlock {
             }
         }
         self.merge_pin_outputs();
+        #[cfg(feature = "pio-pad-diag")]
+        self.bump_pad_out_diag();
+    }
+
+    /// [`Self::step_with_pins`] that also records the SM changing each
+    /// pin (same execution order and results).
+    #[cold]
+    fn step_tracked(&mut self, gpio_in: u32) {
+        for i in 0..4 {
+            if self.sm[i].clock_tick() {
+                let (v0, d0) = (self.shared_pin_values, self.shared_pin_dirs);
+                self.sm[i].execute_cycle(
+                    &self.instr_mem,
+                    &mut self.irq_flags,
+                    gpio_in,
+                    &mut self.shared_pin_values,
+                    &mut self.shared_pin_dirs,
+                );
+                let mut ch = (v0 ^ self.shared_pin_values) | (d0 ^ self.shared_pin_dirs);
+                while ch != 0 {
+                    let b = ch.trailing_zeros() as usize;
+                    ch &= ch - 1;
+                    self.pin_writer[b] = i as u8;
+                }
+            }
+        }
+        let before = (self.pad_out, self.pad_oe);
+        self.merge_pin_outputs();
+        // side-set changes: attribute to the SM whose side-set covers it
+        let mut ch = (before.0 ^ self.pad_out) | (before.1 ^ self.pad_oe);
+        if ch != 0 && self.any_sideset_programmed {
+            for (i, sm) in self.sm.iter().enumerate() {
+                let mask = sm.sideset_pin_mask();
+                let hit = ch & mask;
+                let mut h = hit;
+                while h != 0 {
+                    let b = h.trailing_zeros() as usize;
+                    h &= h - 1;
+                    self.pin_writer[b] = i as u8;
+                }
+                ch &= !hit;
+            }
+        }
         #[cfg(feature = "pio-pad-diag")]
         self.bump_pad_out_diag();
     }
@@ -3473,6 +3529,46 @@ mod tests {
     /// `step_with_pins` unconditional path: enabled SM with a u64 GPIO
     /// sample (the wider-than-u32 path that the bare `step` doesn't
     /// reach). Exercises `local_gpio_window` when gpio_base=0 (default).
+    #[test]
+    fn pin_writer_tracks_set_and_sideset() {
+        let mut pio = PioBlock::new();
+        // SM1: SET PINS, 0 on pin 3 (set base 3, count 1); the shared
+        // latches start high, so this is a change
+        pio.instr_mem[0] = 0xE000;
+        pio.sm[1].pinctrl = (1 << 26) | (3 << 5);
+        pio.sm[1].clkdiv_int = 1;
+        pio.sm[1].clkdiv_frac = 0;
+        // SM2: NOP side 0 on pin 5 (side-set count 1, base 5); the
+        // side-set latches start high, so this is a change
+        pio.instr_mem[1] = 0xA042;
+        pio.sm[2].pinctrl = (1 << 29) | (5 << 10);
+        pio.sm[2].pc = 1;
+        pio.sm[2].clkdiv_int = 1;
+        pio.sm[2].clkdiv_frac = 0;
+        pio.recompute_any_sideset();
+        pio.set_sm_enabled(1, true);
+        pio.set_sm_enabled(2, true);
+        pio.track_pin_writers = true;
+        pio.pin_writer = [9; 32];
+        pio.step_with_pins(0);
+        assert_eq!(pio.pin_writer[3], 1, "SET from SM1");
+        assert_eq!(pio.pin_writer[5], 2, "side-set from SM2");
+        assert_eq!(pio.pin_writer[0], 9, "untouched pins keep their writer");
+        // same result as an untracked block
+        let mut plain = PioBlock::new();
+        plain.instr_mem = pio.instr_mem;
+        for i in [1, 2] {
+            plain.sm[i].pinctrl = pio.sm[i].pinctrl;
+            plain.sm[i].pc = if i == 2 { 1 } else { 0 };
+            plain.sm[i].clkdiv_int = 1;
+            plain.sm[i].clkdiv_frac = 0;
+            plain.set_sm_enabled(i, true);
+        }
+        plain.recompute_any_sideset();
+        plain.step_with_pins(0);
+        assert_eq!((plain.pad_out, plain.pad_oe), (pio.pad_out, pio.pad_oe));
+    }
+
     #[test]
     fn step_with_pins_uses_u64_gpio_sample() {
         let mut pio = PioBlock::new();

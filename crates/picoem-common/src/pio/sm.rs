@@ -214,6 +214,26 @@ impl StateMachine {
     /// FIFO is approaching full — real hardware asserts IOCHRDY low at
     /// that point; the harness doesn't model IOCHRDY feedback, so it
     /// polls this instead.
+    /// Local pins driven by this SM's side-set (empty when disabled or
+    /// without side-set pins).
+    pub fn sideset_pin_mask(&self) -> u32 {
+        if !self.enabled {
+            return 0;
+        }
+        let ss_count = ((self.pinctrl >> 29) & 7) as u8;
+        let side_en = (self.execctrl >> 30) & 1 != 0;
+        let n = if side_en {
+            ss_count.saturating_sub(1)
+        } else {
+            ss_count
+        };
+        if n == 0 {
+            return 0;
+        }
+        let base = (self.pinctrl >> 10) & 0x1F;
+        ((1u32 << n) - 1).rotate_left(base)
+    }
+
     /// Front of the RX FIFO without popping (debug peek).
     pub fn rx_fifo_peek(&self) -> Option<u32> {
         self.rx_fifo.peek()
