@@ -140,6 +140,9 @@ impl ThreadedEmulator {
                 pending_panic_inject: _,
             bus_is_placeholder: _,
             shutdown_requested,
+            // The threaded runtime ticks peripherals once per quantum.
+            peripheral_quantum: _,
+            peripheral_backlog: _,
         } = emu;
         // ThreadedEmulator currently only supports the Arm arm — RISC-V
         // (Hazard3) lives behind the P1a enum but doesn't thread yet.
@@ -245,6 +248,19 @@ impl ThreadedEmulator {
             // PACKAGE_SEL is served by the threaded `sysinfo_read`; the
             // ADC channel count travels with `adc`.
             package: _,
+            // clk_sys → clk_ref tick remainder, carried into TimersState.
+            ticks_ref_remainder,
+            // Serial-only clock state (2026-12): clk_ref divider, aux
+            // clock registers, FC0. The threaded runtime keeps its own
+            // clock model; see tech_debt.md.
+            clk_ref_div: _,
+            clk_aux_regs: _,
+            clk_peri_configured: _,
+            fc0: _,
+            // Boot locks are only used by the bootrom before the threaded
+            // handoff point.
+            bootlock_stat: _,
+            bootram_write_once: _,
         } = bus;
 
         let shared_mem = Arc::new(SharedMemory::from_memory(
@@ -319,6 +335,7 @@ impl ThreadedEmulator {
                 ticks,
                 timer0,
                 timer1,
+                ref_remainder: ticks_ref_remainder,
             }),
             dma: Mutex::new(DmaState { dma }),
             usb: Mutex::new(UsbState { usbctrl }),
@@ -784,6 +801,11 @@ fn core_worker_body(
         let pending = shared.atomics.take_irq_pending(idx);
         if pending != 0 {
             core.ppb.merge_irq_pending(pending);
+            // WFE also wakes on a preempting (or, with SEVONPEND, any)
+            // newly pending IRQ — same rule as the serial wake_checks.
+            if shared.atomics.is_wfe_waiting(idx) && core.wfe_wake_on_pending(pending) {
+                shared.atomics.clear_wfe_waiting(idx);
+            }
         }
 
         // Hoist the cross-thread atomic loads out of the inner hot path.
@@ -1114,7 +1136,14 @@ fn tick_peripherals(shared: &SharedState, cycles: u32) {
     // Steps 1–3 under a single timers-lock acquire (HLD V7 §3.1).
     {
         let mut timers = shared.peripherals.timers.lock().unwrap();
-        timers.ticks.advance_all(cycles);
+        // TICKS count clk_ref, not clk_sys (same conversion as
+        // `Bus::tick_clocked_peripherals`).
+        let sys_hz = tree.sys_clk_hz.max(1) as u64;
+        let total = timers.ref_remainder + cycles as u64 * tree.ref_clk_hz as u64;
+        timers.ref_remainder = total % sys_hz;
+        timers
+            .ticks
+            .advance_all((total / sys_hz).min(u32::MAX as u64) as u32);
 
         if !held(RESET_TIMER0) {
             let edges = timers.ticks.take_timer0_edges();

@@ -25,7 +25,12 @@ impl CortexM33 {
         // Check CPACR (2 bits per coprocessor). Phase 0b.1 Commit B:
         // per-core PPB (including CPACR) now lives on `self.ppb`.
         let cpacr = self.ppb.cpacr;
-        let access = (cpacr >> (coproc as u32 * 2)) & 0x3;
+        // The FPU answers to coprocessor numbers 10 and 11 (11 for some
+        // double-register encodings such as VPUSH {d8}); the Cortex-M33
+        // gates all of it with CPACR.CP10. pico-sdk `runtime_init` sets
+        // only CP10, so checking CP11 here would fault every VPUSH {dN}.
+        let gate = if coproc == 11 { 10 } else { coproc as u32 };
+        let access = (cpacr >> (gate * 2)) & 0x3;
         if access == 0 {
             self.pending_fault = Some(Fault::UsageFault);
             return 0;
@@ -921,6 +926,100 @@ mod tests {
         let (hw0, hw1) = encode_mcr_full(0, 0, 3, 1, 0, 0);
         cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
         assert_eq!(bus.sio.gpio_out, 0);
+        assert!(cpu.pending_fault.is_none());
+    }
+
+    /// pico-sdk enables CP10 only; FPU encodings on coprocessor 11
+    /// (VPUSH/VPOP of D registers in an ISR prologue) must still run.
+    #[test]
+    fn test_cp11_fpu_ops_gated_by_cp10() {
+        let mut cpu = CortexM33::for_test(0);
+        let mut bus = Bus::default();
+        cpu.ppb.cpacr = 0x3 << 20; // CP10 full access, CP11 = 0
+        cpu.regs.r[13] = 0x2000_1000;
+        cpu.regs.msp = 0x2000_1000;
+        // VPUSH {d8} = ED2D 8B02 (coprocessor 11)
+        cpu.thumb32_coprocessor(0xED2D, 0x8B02, &mut bus);
+        assert!(cpu.pending_fault.is_none(), "{:?}", cpu.pending_fault);
+        // without CP10 it is a UsageFault
+        let mut cpu = CortexM33::for_test(0);
+        cpu.ppb.cpacr = 0x3 << 22; // only CP11
+        cpu.thumb32_coprocessor(0xED2D, 0x8B02, &mut bus);
+        assert!(matches!(cpu.pending_fault, Some(Fault::UsageFault)));
+    }
+
+    fn fpu_cpu() -> (CortexM33, Bus) {
+        let mut cpu = CortexM33::for_test(0);
+        cpu.ppb.cpacr = 0xF << 20;
+        cpu.regs.r[13] = 0x2000_1000;
+        cpu.regs.msp = 0x2000_1000;
+        (cpu, Bus::default())
+    }
+
+    #[test]
+    fn test_vpush_vpop_d_registers() {
+        let (mut cpu, mut bus) = fpu_cpu();
+        for i in 16..20 {
+            cpu.regs.s[i] = f32::from_bits(0xA000_0000 + i as u32);
+        }
+        // VPUSH {d8-d9} = ED2D 8B04
+        cpu.thumb32_coprocessor(0xED2D, 0x8B04, &mut bus);
+        assert!(cpu.pending_fault.is_none());
+        assert_eq!(cpu.regs.r[13], 0x2000_0FF0);
+        for i in 0..4u32 {
+            assert_eq!(bus.read32(0x2000_0FF0 + 4 * i, 0), 0xA000_0010 + i);
+        }
+        for i in 16..20 {
+            cpu.regs.s[i] = 0.0;
+        }
+        // VPOP {d8-d9} = ECBD 8B04
+        cpu.thumb32_coprocessor(0xECBD, 0x8B04, &mut bus);
+        assert_eq!(cpu.regs.r[13], 0x2000_1000);
+        for i in 16..20 {
+            assert_eq!(cpu.regs.s[i].to_bits(), 0xA000_0000 + i as u32);
+        }
+    }
+
+    #[test]
+    fn test_vldr_vstr_d_register() {
+        let (mut cpu, mut bus) = fpu_cpu();
+        cpu.regs.r[0] = 0x2000_0800;
+        bus.write32(0x2000_0808, 0x1234_5678, 0);
+        bus.write32(0x2000_080C, 0x9ABC_DEF0, 0);
+        // VLDR d1, [r0, #8] = ED90 1B02
+        cpu.thumb32_coprocessor(0xED90, 0x1B02, &mut bus);
+        assert_eq!(cpu.regs.s[2].to_bits(), 0x1234_5678);
+        assert_eq!(cpu.regs.s[3].to_bits(), 0x9ABC_DEF0);
+        // VSTR d1, [r0] = ED80 1B00
+        cpu.thumb32_coprocessor(0xED80, 0x1B00, &mut bus);
+        assert_eq!(bus.read32(0x2000_0800, 0), 0x1234_5678);
+        assert_eq!(bus.read32(0x2000_0804, 0), 0x9ABC_DEF0);
+        // D16 (D bit set) does not exist on FPv5-SP: VLDR d16 = EDD0 0B00
+        cpu.thumb32_coprocessor(0xEDD0, 0x0B00, &mut bus);
+        assert!(cpu.pending_fault.is_some());
+    }
+
+    #[test]
+    fn test_vmov_two_core_regs() {
+        let (mut cpu, mut bus) = fpu_cpu();
+        cpu.regs.r[0] = 0x1111_1111;
+        cpu.regs.r[1] = 0x2222_2222;
+        // VMOV d2, r0, r1 = EC41 0B12
+        cpu.thumb32_coprocessor(0xEC41, 0x0B12, &mut bus);
+        assert_eq!(cpu.regs.s[4].to_bits(), 0x1111_1111);
+        assert_eq!(cpu.regs.s[5].to_bits(), 0x2222_2222);
+        // VMOV r2, r3, d2 = EC53 2B12
+        cpu.thumb32_coprocessor(0xEC53, 0x2B12, &mut bus);
+        assert_eq!(cpu.regs.r[2], 0x1111_1111);
+        assert_eq!(cpu.regs.r[3], 0x2222_2222);
+        // VMOV s3, s4, r0, r1 = EC41 0A31 (Sm = Vm:M = 0001:1 = s3)
+        cpu.thumb32_coprocessor(0xEC41, 0x0A31, &mut bus);
+        assert_eq!(cpu.regs.s[3].to_bits(), 0x1111_1111);
+        assert_eq!(cpu.regs.s[4].to_bits(), 0x2222_2222);
+        // VMOV r4, r5, s3, s4 = EC55 4A31
+        cpu.thumb32_coprocessor(0xEC55, 0x4A31, &mut bus);
+        assert_eq!(cpu.regs.r[4], 0x1111_1111);
+        assert_eq!(cpu.regs.r[5], 0x2222_2222);
         assert!(cpu.pending_fault.is_none());
     }
 

@@ -527,6 +527,31 @@ impl CortexM33 {
     ///
     /// The lowest (most restrictive in architectural terms, numerically
     /// smallest) of these wins.
+    /// WFE wake test for newly pending external IRQs (`pending` = NVIC
+    /// lines just asserted by peripherals): with SCR.SEVONPEND any of them
+    /// is a wake-up event; otherwise only an enabled IRQ whose priority
+    /// would preempt the current execution priority.
+    pub(crate) fn wfe_wake_on_pending(&self, pending: u64) -> bool {
+        if self.ppb.scr & (1 << 4) != 0 {
+            return true;
+        }
+        let iser = self.ppb.nvic_iser[0].load(std::sync::atomic::Ordering::Acquire) as u64
+            | (self.ppb.nvic_iser[1].load(std::sync::atomic::Ordering::Acquire) as u64) << 32;
+        let mut cand = pending & iser;
+        if cand == 0 {
+            return false;
+        }
+        let exec = self.execution_priority();
+        while cand != 0 {
+            let irq = cand.trailing_zeros() as u16;
+            cand &= cand - 1;
+            if self.ppb.exception_priority(16 + irq) < exec {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn execution_priority(&self) -> i16 {
         let mut prio: i16 = 256;
         if self.regs.faultmask & 1 != 0 {

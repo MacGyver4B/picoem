@@ -1066,6 +1066,8 @@ impl Emulator {
             pending_panic_inject: None,
             bus_is_placeholder: false,
             shutdown_requested: self.shutdown_requested,
+            peripheral_quantum: self.peripheral_quantum,
+            peripheral_backlog: 0,
         };
         self.threaded = Some(threaded::ThreadedEmulator::from_emulator(seeded));
         // Mark the flat fields as dead state — they now hold
@@ -1192,11 +1194,22 @@ impl Emulator {
                     // Plain load before the swap: a core parked in WFE (core 1
                     // waiting for multicore_launch) would otherwise cost a
                     // locked RMW every quantum.
-                    if self.bus.atomics.is_wfe_waiting(i)
-                        && self.bus.atomics.event_flag_load(i)
-                        && self.bus.atomics.event_flag_consume(i)
-                    {
-                        self.bus.atomics.clear_wfe_waiting(i);
+                    if self.bus.atomics.is_wfe_waiting(i) {
+                        if self.bus.atomics.event_flag_load(i)
+                            && self.bus.atomics.event_flag_consume(i)
+                        {
+                            self.bus.atomics.clear_wfe_waiting(i);
+                        } else {
+                            // WFE also wakes when an exception becomes
+                            // pending that would preempt (ARMv8-M B11.2
+                            // WaitForEvent), or with SCR.SEVONPEND on any
+                            // newly pending one. pico-sdk sleep_us relies
+                            // on this: the alarm IRQ wakes the `wfe` loop.
+                            let pending = self.bus.atomics.irq_pending_load(i);
+                            if pending != 0 && arm[i].wfe_wake_on_pending(pending) {
+                                self.bus.atomics.clear_wfe_waiting(i);
+                            }
+                        }
                     }
                     // WFI wake: enabled pending IRQ clears WFI sleep.
                     // The peek is non-consuming; the next step() will

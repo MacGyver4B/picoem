@@ -564,8 +564,15 @@ impl CortexM33 {
     /// coproc is 10 or 11.
     pub(crate) fn fpu_execute<B: CoreBus>(&mut self, hw0: u16, hw1: u16, bus: &mut B) -> u32 {
         let coproc = ((hw1 >> 8) & 0xF) as u8;
-        if coproc == 11 {
-            // Double-precision not present on RP2350
+        // Coprocessor 11 = the double-precision encodings. The RP2350's
+        // FPv5-SP unit has no double arithmetic, but the size-independent
+        // transfers work on the D view of the register file (Dn = S2n:S2n+1,
+        // D0..D15): VLDR/VSTR/VLDM/VSTM/VPUSH/VPOP {Dn} and VMOV Rt,Rt2,Dm.
+        // Compilers use VPUSH {d8..} to save s16..s31 in ISR prologues.
+        let hw0_11_8_early = (hw0 >> 8) & 0xF;
+        let is_vmov64 = hw0 & 0xFFE0 == 0xEC40 && (hw1 >> 6) & 0x3 == 0 && hw1 & 0x10 != 0;
+        if coproc == 11 && !is_vmov64 && !(hw0_11_8_early == 0xC || hw0_11_8_early == 0xD) {
+            // Double-precision data processing / register transfer
             return self.thumb32_undefined(hw0, hw1, bus);
         }
 
@@ -597,6 +604,13 @@ impl CortexM33 {
         // `(hw1 & 0x10) == 0` means "CDP form" — the data-processing branch.
         // The set bit is reserved for coprocessor register transfers, which
         // the 0xFE family does not use.
+        if is_vmov64 {
+            return self.fpu_vmov64(coproc == 11, hw0, hw1, bus);
+        }
+        if coproc == 11 {
+            return self.fpu_load_store_d(hw0, hw1, bus);
+        }
+
         let hw0_15_8 = (hw0 >> 8) & 0xFF;
         if hw0_15_8 == 0xFE && hw1 & 0x10 == 0 {
             return self.fpu_v8m_dp(hw0, hw1);
@@ -1205,6 +1219,111 @@ impl CortexM33 {
                 1 + count as u32 // load: 1 + N cycles
             } else {
                 count as u32 // store: N cycles
+            }
+        }
+    }
+
+    /// VMOV between two core registers and two consecutive S registers
+    /// (coprocessor 10) or one D register (coprocessor 11):
+    /// hw0 = `1110 1100 010 op Rt2`, hw1 = `Rt 101 sz 00 M 1 Vm`.
+    /// op = 1: FP → core. S form: Sm = Vm:M, pair Sm/Sm+1; D form:
+    /// Dm = M:Vm = S2m:S2m+1 (Rt gets the low word). Sm = 31 or Dm >= 16
+    /// is UNDEFINED/UNPREDICTABLE here.
+    fn fpu_vmov64<B: CoreBus>(&mut self, double: bool, hw0: u16, hw1: u16, bus: &mut B) -> u32 {
+        let to_core = hw0 & 0x10 != 0;
+        let rt2 = (hw0 & 0xF) as usize;
+        let rt = ((hw1 >> 12) & 0xF) as usize;
+        let m = ((hw1 >> 5) & 1) as usize;
+        let vm = (hw1 & 0xF) as usize;
+        let s0 = if double {
+            if m != 0 {
+                return self.thumb32_undefined(hw0, hw1, bus);
+            }
+            vm << 1
+        } else {
+            (vm << 1) | m
+        };
+        if s0 >= 31 || rt == 15 || rt2 == 15 || (to_core && rt == rt2) {
+            return self.thumb32_undefined(hw0, hw1, bus);
+        }
+        if to_core {
+            self.regs.r[rt] = self.regs.s[s0].to_bits();
+            self.regs.r[rt2] = self.regs.s[s0 + 1].to_bits();
+        } else {
+            self.regs.s[s0] = f32::from_bits(self.regs.r[rt]);
+            self.regs.s[s0 + 1] = f32::from_bits(self.regs.r[rt2]);
+        }
+        1
+    }
+
+    /// Coprocessor-11 (D register) loads and stores on the single-
+    /// precision register file: VLDR/VSTR Dd (two words) and
+    /// VLDM/VSTM/VPUSH/VPOP {Dd..} (imm8 words; an odd imm8 is the
+    /// FLDMX/FSTMX form, which transfers imm8-1 words and writes back
+    /// imm8). Dd = D:Vd; D16..D31 do not exist on this FPU.
+    fn fpu_load_store_d<B: CoreBus>(&mut self, hw0: u16, hw1: u16, bus: &mut B) -> u32 {
+        let p = (hw0 >> 8) & 1;
+        let u = (hw0 >> 7) & 1;
+        let w = (hw0 >> 5) & 1;
+        let l = (hw0 >> 4) & 1;
+        let rn = (hw0 & 0xF) as usize;
+        let d = (((hw0 >> 6) & 1) << 4) as usize | ((hw1 >> 12) & 0xF) as usize;
+        let imm8 = (hw1 & 0xFF) as u32;
+        if d >= 16 {
+            return self.thumb32_undefined(hw0, hw1, bus);
+        }
+        let sd = d << 1;
+        if p == 1 && w == 0 {
+            // VLDR / VSTR .64
+            let base = if rn == 15 {
+                self.read_pc() & !0x3
+            } else {
+                self.regs.r[rn]
+            };
+            let addr = if u != 0 {
+                base.wrapping_add(imm8 << 2)
+            } else {
+                base.wrapping_sub(imm8 << 2)
+            };
+            if l != 0 {
+                self.regs.s[sd] = f32::from_bits(self.bus_read32(addr, bus));
+                self.regs.s[sd + 1] = f32::from_bits(self.bus_read32(addr.wrapping_add(4), bus));
+                3
+            } else {
+                self.bus_write32(addr, self.regs.s[sd].to_bits(), bus);
+                self.bus_write32(addr.wrapping_add(4), self.regs.s[sd + 1].to_bits(), bus);
+                2
+            }
+        } else {
+            let words = (imm8 & !1) as usize;
+            if words == 0 || sd + words > 32 || p == u {
+                return self.thumb32_undefined(hw0, hw1, bus);
+            }
+            let base = self.regs.r[rn];
+            let mut addr = if u != 0 {
+                base
+            } else {
+                base.wrapping_sub(imm8 << 2)
+            };
+            for i in 0..words {
+                if l != 0 {
+                    self.regs.s[sd + i] = f32::from_bits(self.bus_read32(addr, bus));
+                } else {
+                    self.bus_write32(addr, self.regs.s[sd + i].to_bits(), bus);
+                }
+                addr = addr.wrapping_add(4);
+            }
+            if w != 0 {
+                self.regs.r[rn] = if u != 0 {
+                    base.wrapping_add(imm8 << 2)
+                } else {
+                    base.wrapping_sub(imm8 << 2)
+                };
+            }
+            if l != 0 {
+                1 + words as u32
+            } else {
+                words as u32
             }
         }
     }

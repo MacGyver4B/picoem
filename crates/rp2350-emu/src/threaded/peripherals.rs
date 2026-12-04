@@ -504,6 +504,8 @@ pub struct TimersState {
     pub timer0: TimerRegs,
     /// TIMER1 — same shape as TIMER0.
     pub timer1: TimerRegs,
+    /// sys_clk → clk_ref conversion remainder (TICKS count clk_ref).
+    pub ref_remainder: u64,
 }
 
 impl TimersState {
@@ -514,6 +516,7 @@ impl TimersState {
             ticks: TicksRegs::post_bootrom(),
             timer0: TimerRegs::new(IRQ_TIMER0_IRQ_0),
             timer1: TimerRegs::new(IRQ_TIMER1_IRQ_0),
+            ref_remainder: 0,
         }
     }
 }

@@ -15,7 +15,7 @@ const TIMERAWL: u32 = TIMER0 + 0x28;
 const INTR: u32 = TIMER0 + 0x3C;
 
 /// Cores halted, all blocks out of reset, TIMER0 ticking at 1 MHz from
-/// the 150 MHz system clock.
+/// the 12 MHz clk_ref (system clock 150 MHz).
 fn timer_emu(peripheral_quantum: u32) -> Emulator {
     let mut e = EmulatorBuilder::new(Config::default())
         .step_quantum(8)
@@ -26,7 +26,7 @@ fn timer_emu(peripheral_quantum: u32) -> Emulator {
         e.core_mut(c).halt();
     }
     e.bus.write32(RESETS, 0, 0);
-    e.bus.write32(TICKS_TIMER0_CYCLES, 150, 0);
+    e.bus.write32(TICKS_TIMER0_CYCLES, 12, 0);
     e.bus.write32(TICKS_TIMER0_CTRL, 1, 0);
     e
 }

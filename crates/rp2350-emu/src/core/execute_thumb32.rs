@@ -602,6 +602,15 @@ impl CortexM33 {
             let base = self.regs.r[rn];
             let addr = if p { base.wrapping_add(offset) } else { base };
 
+            // LDR PC with writeback (`ldr.w pc, [sp], #4`): the base update
+            // must land before a possible exception return, which unstacks
+            // from the updated SP. Writing back afterwards would clobber
+            // the restored register.
+            if load && rt == 15 && (w || !p) {
+                self.regs.r[rn] = base.wrapping_add(offset);
+                return self.thumb32_ls_single_access(size, sign, load, rt, addr, bus);
+            }
+
             // Perform the memory access before writeback
             let cycles = self.thumb32_ls_single_access(size, sign, load, rt, addr, bus);
 
@@ -707,6 +716,14 @@ impl CortexM33 {
                     if i == 15 {
                         if Self::is_exc_return(val) {
                             bus.set_burst_mode(false);
+                            // `ldmia.w sp!, {.., pc}`: the exception return
+                            // unstacks from the written-back SP.
+                            if w && reglist & (1 << rn) == 0 {
+                                self.regs.r[rn] = match op {
+                                    0b01 => self.regs.r[rn].wrapping_add(count * 4),
+                                    _ => self.regs.r[rn].wrapping_sub(count * 4),
+                                };
+                            }
                             return self.exit_exception(val, bus);
                         }
                         self.regs.set_pc(val & !1);

@@ -37,6 +37,40 @@ Still open, none of them needed by the test image:
    seeded pass (silicon faults); `rcp_random_byte` is a xorshift, not the
    delay PRNG; no random delays.
 
+## Runtime clock changes — remaining gaps (2026-12-04, rp2350b-fixes)
+
+`crates/rp2350-emu/tests/clock_change.rs` runs a pico-sdk image
+(`roms/rp2350/sdk_clock.bin`) at 150, 48 and 133 MHz via
+`set_sys_clock_khz` and checks `clock_get_hz`, FC0 and TIMER0 against the
+emulated cycles. Fixed for that: TICKS count clk_ref instead of clk_sys
+(TIMER0/1 ran 12.5x fast at 150 MHz; also in the threaded runtime), CLOCKS
+aux/ref divider registers stored, FC0 frequency counter, coprocessor-11
+transfers on the D view of the FPv5-SP register file (VPUSH/VPOP/VLDM/
+VSTM/VLDR/VSTR {Dn}, VMOV Rt,Rt2,Dm/Sm,Sm+1; CP11 gated by CPACR.CP10),
+exception return through `ldmia.w sp!, {.., pc}` / `ldr.w pc, [sp], #4`
+(unstacked from the SP before writeback), and WFE wake on a newly pending
+preempting IRQ or with SCR.SEVONPEND (pico-sdk `sleep_us`).
+
+Still open:
+
+1. **FC0 measures instantly**: writing FC0_SRC sets DONE with the exact
+   frequency at once; silicon takes the configured interval and has
+   +/- 1 reference-period error.
+2. **Threaded runtime** has no FC0, no stored aux/ref dividers and no
+   clk_peri selection; it does convert TICKS to clk_ref. Its tests need
+   >= 6 host cores (`ThreadingUnavailable` on the 2-core build VM, so the
+   threaded changes here are compile-checked only).
+3. **WFE wake** looks only at IRQs freshly asserted by peripherals
+   (`CoreAtomics::irq_pending`). An IRQ already pending in NVIC_ISPR that
+   becomes preemptable while the core sleeps (priority/BASEPRI change by
+   the other core, NVIC_ISER write) does not wake WFE. Exception entry/
+   return does not set the event register.
+4. **D16..D31 / double arithmetic** are UNDEFINED as on silicon (FPv5-SP);
+   VMOV Sm,Sm+1 with Sm = s31 also faults (UNPREDICTABLE on silicon).
+5. **`test_pacer_behind_detection`** (picoem-common pacer) is wall-clock
+   and load dependent: it fails on a loaded 2-core VM with or without
+   these changes. Known, not a regression.
+
 ## OneROM PIO ServingOracle fire-32-a servable sweep accepted (2026-05-04, Stage 4C)
 
 **Status:** resolved for servable pin-pattern byte correctness. Stage 4A added

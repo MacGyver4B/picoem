@@ -157,37 +157,23 @@ impl Bus {
     // forever.
     pub(crate) fn clocks_read(&self, offset: u32) -> u32 {
         match offset {
-            // clk_gpout0..3 — non-glitchless, `_SELECTED` reads 1.
-            // CTRL/DIV are plain-storage from `peripheral_regs` (see
-            // the HashMap fallthrough in write32 for APB peripherals
-            // that don't have a dedicated backing store yet).
-            0x000 | 0x004 => 0, // CLK_GPOUT0_CTRL / DIV — storage not modelled
-            0x008 => 1,         // CLK_GPOUT0_SELECTED
-            0x00C | 0x010 => 0, // CLK_GPOUT1_CTRL / DIV
-            0x014 => 1,         // CLK_GPOUT1_SELECTED
-            0x018 | 0x01C => 0, // CLK_GPOUT2_CTRL / DIV
-            0x020 => 1,         // CLK_GPOUT2_SELECTED
-            0x024 | 0x028 => 0, // CLK_GPOUT3_CTRL / DIV
-            0x02C => 1,         // CLK_GPOUT3_SELECTED
+            // CTRL/DIV of the non-glitchless clocks: plain storage
+            // (GPOUT0..3, PERI, HSTX, USB, ADC); their `_SELECTED` read 1.
+            0x000 | 0x004 | 0x00C | 0x010 | 0x018 | 0x01C | 0x024 | 0x028 | 0x048 | 0x04C
+            | 0x054 | 0x058 | 0x060 | 0x064 | 0x06C | 0x070 => {
+                self.clk_aux_regs[(offset / 4) as usize]
+            }
+            0x008 | 0x014 | 0x020 | 0x02C | 0x050 | 0x05C | 0x068 | 0x074 => 1,
             // clk_ref — glitchless, 2-bit SRC in CTRL[1:0].
             0x030 => self.clk_ref_ctrl,
+            0x034 => self.clk_ref_div,
             0x038 => 1 << (self.clk_ref_ctrl & 0x3), // CLK_REF_SELECTED
             // clk_sys — glitchless, 1-bit SRC in CTRL[0].
             0x03C => self.clk_sys_ctrl,
             0x040 => self.clk_sys_div,
             0x044 => 1 << (self.clk_sys_ctrl & 0x1), // CLK_SYS_SELECTED
-            // clk_peri — non-glitchless.
-            0x048 | 0x04C => 0, // CTRL / DIV — storage not modelled
-            0x050 => 1,         // CLK_PERI_SELECTED
-            // clk_hstx — non-glitchless (RP2350-only block).
-            0x054 | 0x058 => 0, // CTRL / DIV
-            0x05C => 1,         // CLK_HSTX_SELECTED
-            // clk_usb — non-glitchless.
-            0x060 | 0x064 => 0,
-            0x068 => 1, // CLK_USB_SELECTED
-            // clk_adc — non-glitchless.
-            0x06C | 0x070 => 0,
-            0x074 => 1, // CLK_ADC_SELECTED
+            // FC0 frequency counter
+            0x08C..=0x0A8 => self.fc0[((offset - 0x08C) / 4) as usize],
             _ => 0,
         }
     }
@@ -253,8 +239,50 @@ impl Bus {
         }
         match offset {
             0x030 => self.clk_ref_ctrl = apply(self.clk_ref_ctrl),
+            0x034 => self.clk_ref_div = apply(self.clk_ref_div),
             0x03C => self.clk_sys_ctrl = apply(self.clk_sys_ctrl),
             0x040 => self.clk_sys_div = apply(self.clk_sys_div),
+            0x000 | 0x004 | 0x00C | 0x010 | 0x018 | 0x01C | 0x024 | 0x028 | 0x048 | 0x04C
+            | 0x054 | 0x058 | 0x060 | 0x064 | 0x06C | 0x070 => {
+                let i = (offset / 4) as usize;
+                self.clk_aux_regs[i] = apply(self.clk_aux_regs[i]);
+                if offset == 0x048 {
+                    self.clk_peri_configured = true;
+                }
+            }
+            // FC0: REF_KHZ .. INTERVAL plain storage
+            0x08C..=0x09C => {
+                let i = ((offset - 0x08C) / 4) as usize;
+                self.fc0[i] = apply(self.fc0[i]);
+            }
+            // FC0_SRC: a non-NULL source starts a measurement. Modelled as
+            // finishing at once (the counter's interval is not timed):
+            // STATUS = DONE | PASS (or FAST/SLOW + FAIL against MIN/MAX,
+            // DIED for a stopped clock), RESULT = kHz[29:5] + 1/32 kHz[4:0].
+            0x0A0 => {
+                let src = apply(self.fc0[5]) & 0xFF;
+                self.fc0[5] = src;
+                if src == 0 {
+                    self.fc0[6] = 0;
+                } else {
+                    let hz = self.fc0_source_hz(src) as u64;
+                    let khz = (hz / 1000) as u32;
+                    let frac = (((hz % 1000) * 32) / 1000) as u32;
+                    self.fc0[7] = ((khz << 5) & 0x3FFF_FFE0) | (frac & 0x1F);
+                    let (min, max) = (self.fc0[1], self.fc0[2]);
+                    let mut status = 1 << 4; // DONE
+                    if hz == 0 {
+                        status |= (1 << 28) | (1 << 16); // DIED, FAIL
+                    } else if khz < min {
+                        status |= (1 << 20) | (1 << 16); // SLOW, FAIL
+                    } else if khz > max {
+                        status |= (1 << 24) | (1 << 16); // FAST, FAIL
+                    } else {
+                        status |= 1; // PASS
+                    }
+                    self.fc0[6] = status;
+                }
+            }
             _ => {}
         }
         self.recompute_clock_tree();

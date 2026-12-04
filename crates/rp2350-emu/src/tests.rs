@@ -11671,6 +11671,53 @@ mod stage1_execute_coverage {
         );
     }
 
+    /// Enter PendSV with MSP at 0x2000_2000 and leave `nregs` words plus
+    /// EXC_RETURN pushed below the hardware frame, like an ISR prologue
+    /// `push {r4.., lr}`. Returns (cpu, bus, frame_sp).
+    fn isr_with_pushed_lr(nregs: u32) -> (CortexM33, Bus, u32) {
+        let mut bus = Bus::new();
+        let mut cpu = CortexM33::new(0, bus.atomics.clone());
+        cpu.regs.msp = 0x2000_2000;
+        cpu.regs.r[13] = cpu.regs.msp;
+        cpu.regs.set_pc(0x2000_0300);
+        let vtor: u32 = 0x2000_4000;
+        cpu.ppb.vtor = vtor;
+        bus.write32(vtor + 14 * 4, 0x2000_0200 | 1, 0);
+        cpu.test_enter_exception(14, &mut bus);
+        let frame = cpu.regs.r[13];
+        let sp = frame - 4 * (nregs + 1);
+        for i in 0..nregs {
+            bus.write32(sp + 4 * i, 0x1111_0000 + i, 0);
+        }
+        bus.write32(sp + 4 * nregs, 0xFFFF_FFF9, 0);
+        cpu.regs.r[13] = sp;
+        (cpu, bus, frame)
+    }
+
+    // `ldmia.w sp!, {r4, r5, pc}` popping EXC_RETURN must unstack from the
+    // written-back SP (GCC's epilogue for ISRs that push many registers).
+    #[test]
+    fn ldm_wide_pc_exc_return_unstacks_after_writeback() {
+        let (mut cpu, mut bus, frame) = isr_with_pushed_lr(2);
+        cpu.execute_one_wide_with_bus(0xE8BD, 0x8030, &mut bus);
+        assert!(cpu.pending_fault.is_none(), "{:?}", cpu.pending_fault);
+        assert_eq!(cpu.regs.ipsr(), 0);
+        assert_eq!(cpu.regs.pc(), 0x2000_0300);
+        assert_eq!(cpu.regs.sp(), frame + 32);
+    }
+
+    // `ldr.w pc, [sp], #4` popping EXC_RETURN: same rule, and the post-index
+    // writeback must not clobber the restored SP afterwards.
+    #[test]
+    fn ldr_wide_post_index_pc_exc_return_unstacks_after_writeback() {
+        let (mut cpu, mut bus, frame) = isr_with_pushed_lr(0);
+        cpu.execute_one_wide_with_bus(0xF85D, 0xFB04, &mut bus);
+        assert!(cpu.pending_fault.is_none(), "{:?}", cpu.pending_fault);
+        assert_eq!(cpu.regs.ipsr(), 0);
+        assert_eq!(cpu.regs.pc(), 0x2000_0300);
+        assert_eq!(cpu.regs.sp(), frame + 32);
+    }
+
     // line 719 else arm: POP without PC → cost = 1 + count (no +3).
     #[test]
     fn pop_without_pc_cycle_cost() {

@@ -317,6 +317,9 @@ pub struct Bus {
     pub resets_state: u32,
     /// TICKS block (HLD V5 §5.4). Six-domain 1 µs tick generator.
     pub(crate) ticks: TicksRegs,
+    /// Remainder of the sys_clk → clk_ref conversion for TICKS, in units
+    /// of 1/sys_clk_hz (so no clk_ref cycle is lost between quanta).
+    pub(crate) ticks_ref_remainder: u64,
     /// TIMER0 — 64-bit microsecond counter + four alarms (HLD V5 §5.4).
     pub(crate) timer0: TimerRegs,
     /// TIMER1 — same shape as TIMER0, driven by the TIMER1 TICKS domain.
@@ -415,6 +418,18 @@ pub struct Bus {
     /// [31:16] integer divider (0 treated as 1), [15:0] fractional (ignored).
     /// Reset value 0x0001_0000 = integer div 1.
     pub(crate) clk_sys_div: u32,
+    /// CLK_REF_DIV (0x034), INT in [23:16]; reset 1.
+    pub(crate) clk_ref_div: u32,
+    /// CTRL/DIV of the non-glitchless clocks, indexed `offset / 4` for
+    /// offsets 0x000..0x074 (GPOUT0..3, PERI, HSTX, USB, ADC). The
+    /// glitchless clk_ref / clk_sys use the fields above.
+    pub(crate) clk_aux_regs: [u32; 30],
+    /// Firmware has written CLK_PERI_CTRL: from then on `peri_clk_hz`
+    /// follows the register (until then it keeps the post-bootrom seed).
+    pub(crate) clk_peri_configured: bool,
+    /// FC0 frequency counter, offsets 0x08C..0x0A8: REF_KHZ, MIN_KHZ,
+    /// MAX_KHZ, DELAY, INTERVAL, SRC, STATUS, RESULT.
+    pub(crate) fc0: [u32; 8],
     /// Derived clock-tree frequencies. Recomputed after each write to
     /// CLK_REF_CTRL / CLK_SYS_CTRL / CLK_SYS_DIV or any PLL_SYS /
     /// PLL_USB register.
@@ -611,6 +626,7 @@ impl Bus {
             peripheral_regs: HashMap::new(),
             resets_state: RESETS_POST_BOOTROM,
             ticks: TicksRegs::post_bootrom(),
+            ticks_ref_remainder: 0,
             timer0: TimerRegs::new(IRQ_TIMER0_IRQ_0),
             timer1: TimerRegs::new(IRQ_TIMER1_IRQ_0),
             uart: [
@@ -657,6 +673,10 @@ impl Bus {
             clk_ref_ctrl: 0,
             clk_sys_ctrl: 0,
             clk_sys_div: 0x0001_0000,
+            clk_ref_div: 0x0001_0000,
+            clk_aux_regs: [0; 30],
+            clk_peri_configured: false,
+            fc0: [0; 8],
             clock_tree: post_bootrom_tree,
             pll_sys_regs: [0x0000_0001, 0x0000_002D, 0, 0x0007_7000],
             pll_usb_regs: [0x0000_0001, 0x0000_002D, 0, 0x0007_7000],
@@ -762,7 +782,7 @@ impl Bus {
     /// See LLD V2 §4.5 for the formulas.
     pub(crate) fn recompute_clock_tree(&mut self) {
         // --- ref_clk_hz -------------------------------------------------
-        let ref_hz = match self.clk_ref_ctrl & 0x3 {
+        let ref_src_hz = match self.clk_ref_ctrl & 0x3 {
             0 => ROSC_FREQ_HZ,
             1 => match (self.clk_ref_ctrl >> 5) & 0x7 {
                 0 => pll_output_hz(&self.pll_usb_regs), // aux: PLL_USB
@@ -771,6 +791,8 @@ impl Bus {
             2 => XOSC_FREQ_HZ,
             _ => ROSC_FREQ_HZ, // reserved — safe fallback
         };
+        // CLK_REF_DIV[23:16]; 0 is reserved → treat as 1.
+        let ref_hz = ref_src_hz / ((self.clk_ref_div >> 16) & 0xFF).max(1);
 
         // --- sys_clk_hz -------------------------------------------------
         let sys_src_hz = match self.clk_sys_ctrl & 0x1 {
@@ -790,6 +812,9 @@ impl Bus {
 
         self.clock_tree.ref_clk_hz = ref_hz;
         self.clock_tree.sys_clk_hz = sys_hz;
+        if self.clk_peri_configured {
+            self.clock_tree.peri_clk_hz = self.aux_clock_hz(0x048);
+        }
 
         debug!(
             sys_clk_hz = sys_hz,
@@ -797,6 +822,53 @@ impl Bus {
             peri_clk_hz = self.clock_tree.peri_clk_hz,
             "clock tree recomputed",
         );
+    }
+
+    /// Frequency of a non-glitchless clock (CTRL at `ctrl_off`: 0x048
+    /// PERI, 0x054 HSTX, 0x060 USB, 0x06C ADC) from its CTRL/DIV: 0 when
+    /// ENABLE (bit 11) is clear. AUXSRC encodings and DIV.INT widths from
+    /// pico-sdk `hardware/regs/clocks.h`; GPIN inputs are not modelled (0).
+    pub(crate) fn aux_clock_hz(&self, ctrl_off: u32) -> u32 {
+        let ctrl = self.clk_aux_regs[(ctrl_off / 4) as usize];
+        let div = self.clk_aux_regs[(ctrl_off / 4 + 1) as usize];
+        if ctrl & (1 << 11) == 0 {
+            return 0;
+        }
+        let sys = self.clock_tree.sys_clk_hz;
+        let pll_sys = pll_output_hz(&self.pll_sys_regs);
+        let pll_usb = pll_output_hz(&self.pll_usb_regs);
+        let aux = (ctrl >> 5) & 0x7;
+        let (src, int_mask) = match ctrl_off {
+            0x048 => (
+                [sys, pll_sys, pll_usb, ROSC_FREQ_HZ, XOSC_FREQ_HZ, 0, 0, 0][aux as usize],
+                0x3,
+            ),
+            0x054 => ([sys, pll_sys, pll_usb, 0, 0, 0, 0, 0][aux as usize], 0x3),
+            _ => (
+                [pll_usb, pll_sys, ROSC_FREQ_HZ, XOSC_FREQ_HZ, 0, 0, 0, 0][aux as usize],
+                0xF,
+            ),
+        };
+        src / ((div >> 16) & int_mask).max(1)
+    }
+
+    /// FC0 frequency counter: the frequency (Hz) of measurement source
+    /// `src` (CLOCKS_FC0_SRC_VALUE_*), 0 for unmodelled sources.
+    pub(crate) fn fc0_source_hz(&self, src: u32) -> u32 {
+        match src {
+            0x01 => pll_output_hz(&self.pll_sys_regs),
+            0x02 | 0x10 => pll_output_hz(&self.pll_usb_regs),
+            0x03 | 0x04 => ROSC_FREQ_HZ,
+            0x05 => XOSC_FREQ_HZ,
+            0x08 => self.clock_tree.ref_clk_hz,
+            0x09 => self.clock_tree.sys_clk_hz,
+            0x0A => self.clock_tree.peri_clk_hz,
+            0x0B => self.aux_clock_hz(0x060),
+            0x0C => self.aux_clock_hz(0x06C),
+            0x0D => self.aux_clock_hz(0x054),
+            0x0E => 32_768, // LPOSC, nominal
+            _ => 0,         // NULL, GPIN0/1, OTP_CLK2FC
+        }
     }
 
     // --- PSRAM window M1 (0x11xx_xxxx cached, 0x15.. uncached, 0x1D.. untranslated) ---
@@ -1230,7 +1302,16 @@ impl Bus {
         // TICKS runs unconditionally — there is no RESETS bit for the
         // tick generator (it is bus-level plumbing). Advance all six
         // domains; consumers (TIMER0/TIMER1/RISCV-MTIME) drain edges.
-        self.ticks.advance_all(sys_clks);
+        // The tick generators count clk_ref (RP2350 datasheet §8.5; the
+        // pico-sdk programs CYCLES = clk_ref / 1 MHz = 12), so convert the
+        // elapsed sys_clks to clk_ref cycles, carrying the remainder. Before
+        // this the domains counted sys_clks and TIMER0/1 ran 12.5x fast at
+        // 150 MHz.
+        let sys_hz = self.clock_tree.sys_clk_hz.max(1) as u64;
+        let total = self.ticks_ref_remainder + sys_clks as u64 * self.clock_tree.ref_clk_hz as u64;
+        let ref_cycles = (total / sys_hz).min(u32::MAX as u64) as u32;
+        self.ticks_ref_remainder = total % sys_hz;
+        self.ticks.advance_all(ref_cycles);
 
         // MTIME (SIO §3.1.8) — drain RISCV TICKS edges and advance the
         // RISC-V platform timer. `Sio::tick_mtime_from_ticks` picks
