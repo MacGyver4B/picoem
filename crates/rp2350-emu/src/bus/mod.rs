@@ -455,6 +455,11 @@ pub struct Bus {
     /// `3=STARTUP (0x00C)`, `4=COUNT (0x01C)`.
     /// Storage-only; STATUS and COUNT are read-only.
     pub(crate) xosc_regs: [u32; 5],
+    /// BOOTRAM `BOOTLOCK_STAT` (0x400E_0808): bit n = boot lock n is
+    /// unclaimed. Reset 0xFF. See `bootram_regs_read`.
+    pub(crate) bootlock_stat: u32,
+    /// BOOTRAM `WRITE_ONCE0/1` (0x400E_0800/0x804): writes OR in.
+    pub(crate) bootram_write_once: [u32; 2],
     /// SIO GPIO_HI_IN (offset 0x008). Upper QSPI GPIO pins.
     /// When flash is loaded, returns pseudo-random noise to simulate
     /// QSPI pin activity (the bootrom samples this to detect flash).
@@ -660,6 +665,8 @@ impl Bus {
             pll_usb_lock_at_cycle: None,
             rosc_regs: [0u32; 9],
             xosc_regs: [0u32; 5],
+            bootlock_stat: 0xFF,
+            bootram_write_once: [0; 2],
             gpio_hi_noise_state: 0xA5A5_A5A5,
             xip_cache_offset: 0,
             sio: Sio::new(),
@@ -839,26 +846,49 @@ impl Bus {
         (0x1C00_0000..0x1C00_4000).contains(&addr)
     }
 
+    /// Flash offset of an XIP address. The cached (`0x10..`), uncached
+    /// (`0x14..`) and uncached-untranslated (`0x1C..`) windows all reach
+    /// chip select 0 through their low 24 bits (RP2350 datasheet §4.4,
+    /// pico-sdk `addressmap.h`); `0x11/0x15/0x1D` are chip select 1
+    /// (PSRAM, see `psram_offset`). The bootrom's flash scan reads the
+    /// picobin block loop through `0x1C..`, so a block beyond the first
+    /// 16 KB must come back from there as well. Other XIP addresses keep
+    /// their full 28-bit offset, which lies outside any flash image.
+    fn xip_flash_offset(addr: u32) -> u32 {
+        match (addr >> 24) & 0x0F {
+            0x0 | 0x4 | 0xC => addr & 0x00FF_FFFF,
+            _ => addr & 0x0FFF_FFFF,
+        }
+    }
+
+    /// XIP cache as SRAM, `XIP_SRAM_BASE..XIP_SRAM_END` =
+    /// `0x13FF_C000..0x1400_0000` (pico-sdk `addressmap.h`). The A4
+    /// bootrom clears it during boot. Backed by the same 16 KB as the
+    /// historical `0x1C00_0000` scratchpad (offset = `addr & 0x3FFF`).
+    fn is_xip_cache_sram(addr: u32) -> bool {
+        (0x13FF_C000..0x1400_0000).contains(&addr)
+    }
+
     fn xip_sram_read8(&self, addr: u32) -> u8 {
-        self.xip_sram[(addr - 0x1C00_0000) as usize]
+        self.xip_sram[(addr & 0x3FFF) as usize]
     }
 
     fn xip_sram_write8(&mut self, addr: u32, val: u8) {
-        self.xip_sram[(addr - 0x1C00_0000) as usize] = val;
+        self.xip_sram[(addr & 0x3FFF) as usize] = val;
     }
 
     fn xip_sram_read16(&self, addr: u32) -> u16 {
-        let off = (addr - 0x1C00_0000) as usize;
+        let off = (addr & 0x3FFF) as usize;
         u16::from_le_bytes([self.xip_sram[off], self.xip_sram[off + 1]])
     }
 
     fn xip_sram_write16(&mut self, addr: u32, val: u16) {
-        let off = (addr - 0x1C00_0000) as usize;
+        let off = (addr & 0x3FFF) as usize;
         self.xip_sram[off..off + 2].copy_from_slice(&val.to_le_bytes());
     }
 
     fn xip_sram_read32(&self, addr: u32) -> u32 {
-        let off = (addr - 0x1C00_0000) as usize;
+        let off = (addr & 0x3FFF) as usize;
         u32::from_le_bytes([
             self.xip_sram[off],
             self.xip_sram[off + 1],
@@ -868,7 +898,7 @@ impl Bus {
     }
 
     fn xip_sram_write32(&mut self, addr: u32, val: u32) {
-        let off = (addr - 0x1C00_0000) as usize;
+        let off = (addr & 0x3FFF) as usize;
         self.xip_sram[off..off + 4].copy_from_slice(&val.to_le_bytes());
     }
 
@@ -1612,10 +1642,12 @@ impl Bus {
 
         let offset = match region {
             0x2 => addr & 0x00FF_FFFF, // strip SRAM alias bits [27:24]
+            0x1 => Self::xip_flash_offset(addr),
             _ => addr & 0x0FFF_FFFF,
         };
         let val = match region {
             0x0 if offset < 0x8000 => self.memory.rom_read8(offset),
+            0x1 if Self::is_xip_cache_sram(addr) => self.xip_sram_read8(addr),
             0x1 if Self::is_xip_sram(addr) && self.flash_loaded => self
                 .memory
                 .xip_read8((addr - 0x1C00_0000) + self.xip_cache_offset),
@@ -1712,6 +1744,9 @@ impl Bus {
                         0x400E_8000 => self.rosc_read(offset),
                         0x4005_0000 => self.pll_sys_read(offset),
                         0x4005_8000 => self.pll_usb_read(offset),
+                        0x400E_0000 if (0x800..0x82C).contains(&offset) => {
+                            self.bootram_regs_read(offset)
+                        }
                         0x400D_0000 => self.qmi_read(offset),
                         TIMER0_BASE => self.timer0.read32(offset),
                         TIMER1_BASE => self.timer1.read32(offset),
@@ -1819,7 +1854,7 @@ impl Bus {
 
         let offset = addr & 0x00FF_FFFF;
         match region {
-            0x1 if Self::is_xip_sram(addr) => {
+            0x1 if Self::is_xip_sram(addr) || Self::is_xip_cache_sram(addr) => {
                 self.xip_sram_write8(addr, val);
                 self.invalidate_pc_range(addr, 1);
             }
@@ -2391,10 +2426,12 @@ impl Bus {
 
         let offset = match region {
             0x2 => addr & 0x00FF_FFFF, // strip SRAM alias bits [27:24]
+            0x1 => Self::xip_flash_offset(addr),
             _ => addr & 0x0FFF_FFFF,
         };
         let val = match region {
             0x0 if offset + 1 < 0x8000 => self.memory.rom_read16(offset),
+            0x1 if Self::is_xip_cache_sram(addr) => self.xip_sram_read16(addr),
             0x1 if Self::is_xip_sram(addr) && self.flash_loaded => self
                 .memory
                 .xip_read16((addr - 0x1C00_0000) + self.xip_cache_offset),
@@ -2489,6 +2526,9 @@ impl Bus {
                         0x400E_8000 => self.rosc_read(offset),
                         0x4005_0000 => self.pll_sys_read(offset),
                         0x4005_8000 => self.pll_usb_read(offset),
+                        0x400E_0000 if (0x800..0x82C).contains(&offset) => {
+                            self.bootram_regs_read(offset)
+                        }
                         0x400D_0000 => self.qmi_read(offset),
                         TIMER0_BASE => self.timer0.read32(offset),
                         TIMER1_BASE => self.timer1.read32(offset),
@@ -2613,7 +2653,7 @@ impl Bus {
 
         let offset = addr & 0x00FF_FFFF;
         match region {
-            0x1 if Self::is_xip_sram(addr) => {
+            0x1 if Self::is_xip_sram(addr) || Self::is_xip_cache_sram(addr) => {
                 self.xip_sram_write16(addr, val);
                 self.invalidate_pc_range(addr, 2);
             }
@@ -3089,10 +3129,12 @@ impl Bus {
 
         let offset = match region {
             0x2 => addr & 0x00FF_FFFF, // strip SRAM alias bits [27:24]
+            0x1 => Self::xip_flash_offset(addr),
             _ => addr & 0x0FFF_FFFF,
         };
         let val = match region {
             0x0 if offset + 3 < 0x8000 => self.memory.rom_read32(offset),
+            0x1 if Self::is_xip_cache_sram(addr) => self.xip_sram_read32(addr),
             0x1 if Self::is_xip_sram(addr) && self.flash_loaded => {
                 // XIP SRAM (0x1C00_0000): when flash is loaded, the bootrom
                 // reads flash through this window. Map reads to flash content
@@ -3138,6 +3180,9 @@ impl Bus {
                         0x400E_8000 => self.rosc_read(offset),
                         0x4005_0000 => self.pll_sys_read(offset),
                         0x4005_8000 => self.pll_usb_read(offset),
+                        0x400E_0000 if (0x800..0x82C).contains(&offset) => {
+                            self.bootram_regs_read(offset)
+                        }
                         0x400D_0000 => self.qmi_read(offset),
                         TIMER0_BASE => self.timer0.read32(offset),
                         TIMER1_BASE => self.timer1.read32(offset),
@@ -3242,7 +3287,7 @@ impl Bus {
 
         let offset = addr & 0x00FF_FFFF;
         match region {
-            0x1 if Self::is_xip_sram(addr) => {
+            0x1 if Self::is_xip_sram(addr) || Self::is_xip_cache_sram(addr) => {
                 self.xip_sram_write32(addr, val);
                 self.invalidate_pc_range(addr, 4);
             }
@@ -3286,6 +3331,9 @@ impl Bus {
                 } else {
                     match base {
                         0x4002_0000 => self.resets_write(offset, val, alias),
+                        0x400E_0000 if (0x800..0x82C).contains(&offset) => {
+                            self.bootram_regs_write(offset, val, alias)
+                        }
                         0x400D_0000 => self.qmi_write_alias(offset, val, alias),
                         0x4001_0000 => self.clocks_write(offset, val, alias),
                         0x4005_0000 => self.pll_sys_write(offset, val, alias),

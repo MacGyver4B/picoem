@@ -6786,6 +6786,68 @@ fn tt_sau_disabled_returns_secure() {
     assert_eq!(result & (1 << 17), 0, "SRVALID should be clear");
 }
 
+/// ARMv8-M load-acquire / store-release family (pico-sdk 2.x spin
+/// locks use LDAEXB). Before the fix these fell through to LDRD/STRD.
+#[test]
+fn load_acquire_store_release_family() {
+    let (mut c, mut bus) = core_and_bus();
+    let a = 0x2000_0100;
+    bus.write32(a, 0x8899_AABB, 0);
+    c.set_reg(4, a);
+    // LDAB r6, [r4]; LDAH r6, [r4]; LDA r6, [r4]
+    for (hw1, want) in [(0x6F8Fu16, 0xBB), (0x6F9F, 0xAABB), (0x6FAF, 0x8899_AABB)] {
+        c.set_reg(6, 0xDEAD);
+        c.execute_one_wide_with_bus(0xE8D4, hw1, &mut bus);
+        assert_eq!(c.reg(6), want, "load hw1={hw1:#x}");
+    }
+    // STLB r5, [r4] / STLH / STL
+    c.set_reg(5, 0x1122_3344);
+    c.execute_one_wide_with_bus(0xE8C4, 0x5F8F, &mut bus);
+    assert_eq!(bus.read32(a, 0), 0x8899_AA44);
+    c.execute_one_wide_with_bus(0xE8C4, 0x5F9F, &mut bus);
+    assert_eq!(bus.read32(a, 0), 0x8899_3344);
+    c.execute_one_wide_with_bus(0xE8C4, 0x5FAF, &mut bus);
+    assert_eq!(bus.read32(a, 0), 0x1122_3344);
+    // LDAEXB r6, [r4] then STLEXB r0, r5, [r4]: succeeds once
+    bus.write32(a, 0, 0);
+    c.execute_one_wide_with_bus(0xE8D4, 0x6FCF, &mut bus);
+    assert_eq!(c.reg(6), 0);
+    c.set_reg(5, 1);
+    c.execute_one_wide_with_bus(0xE8C4, 0x5FC0, &mut bus);
+    assert_eq!(c.reg(0), 0, "STLEXB succeeds after LDAEXB");
+    assert_eq!(bus.read8(a, 0), 1);
+    c.execute_one_wide_with_bus(0xE8C4, 0x5FC0, &mut bus);
+    assert_eq!(c.reg(0), 1, "monitor cleared: second STLEXB fails");
+    // LDAEX / STLEX word
+    c.execute_one_wide_with_bus(0xE8D4, 0x6FEF, &mut bus);
+    c.set_reg(5, 0xCAFE_F00D);
+    c.execute_one_wide_with_bus(0xE8C4, 0x5FE0, &mut bus);
+    assert_eq!(c.reg(0), 0);
+    assert_eq!(bus.read32(a, 0), 0xCAFE_F00D);
+}
+
+/// TTA/TTT/TTAT (A = hw1[7], T = hw1[6]) are TT-family instructions,
+/// not STREX: the A4 bootrom runs `tta r4, r0` (hw1 = 0xF480) before
+/// launching NSBOOT. Before the fix the encoding fell through to STREX,
+/// stored R15 to memory and wrote a status into Rd.
+#[test]
+fn tt_variants_decode_as_tt_not_strex() {
+    for hw1 in [0xF240u16, 0xF280, 0xF2C0] {
+        let (mut c, mut bus) = core_and_bus();
+        c.set_reg(5, 0x2000_0000);
+        bus.write32(0x2000_0000, 0x1234_5678, 0);
+        c.execute_one_wide_with_bus(0xE845, hw1, &mut bus);
+        let result = c.reg(2);
+        assert_ne!(result & (1 << 22), 0, "hw1={hw1:#x}: S bit should be set");
+        assert_ne!(result & (1 << 18), 0, "hw1={hw1:#x}: R bit should be set");
+        assert_eq!(
+            bus.read32(0x2000_0000, 0),
+            0x1234_5678,
+            "hw1={hw1:#x}: memory untouched"
+        );
+    }
+}
+
 #[test]
 fn tt_sau_region_match() {
     // Configure SAU region 3 covering 0x4780-0x7FFF (Secure), then TT an address in range
@@ -19239,123 +19301,8 @@ mod stage7_coprocessor_coverage {
         assert!(matches!(cpu.pending_fault, Some(Fault::UsageFault)));
     }
 
-    // CP0 CDP form (not MRC/MCR) — silent NOP.
-    #[test]
-    fn cp0_cdp_silent_nop() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 0);
-        // CDP: bit 4 of hw1 must be 0 (not MCR/MRC).
-        let hw0: u16 = 0xEE00;
-        let hw1: u16 = 0u16 << 8; // coproc=0, bit4=0
-        let cycles = cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cycles, 1);
-        assert!(cpu.pending_fault.is_none());
-    }
-
-    // CP0 LO_OUT bulk MRC with op2 != 0 (returns 0).
-    #[test]
-    fn cp0_lo_out_bulk_mrc_unknown_op2_returns_zero() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 0);
-        bus.sio.gpio_out = 0x1234;
-        // MRC CP0, opc1=0, CRn=0, Rt=3, op2=2 (unknown), CRm=0.
-        let hw0: u16 = 0xEE10; // L=1
-        let hw1: u16 = (3u16 << 12) | (2u16 << 5) | 0x10;
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.regs.r[3], 0);
-    }
-
-    // CP0 LO_OUT bulk MCR with op2 = 0..3 (put/set/clr/xor), then op2>=4 (ignored).
-    #[test]
-    fn cp0_lo_out_bulk_mcr_unknown_op2_ignored() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 0);
-        bus.sio.gpio_out = 0x0F0F;
-        cpu.regs.r[1] = 0xAAAA;
-        // MCR CP0, opc1=0, CRn=0, Rt=1, op2=5 (unknown), CRm=0.
-        let hw0: u16 = 0xEE00;
-        let hw1: u16 = (1u16 << 12) | (5u16 << 5) | 0x10;
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        // gpio_out unchanged.
-        assert_eq!(bus.sio.gpio_out, 0x0F0F);
-    }
-
-    // CP0 LO_OE bulk MRC unknown op2 returns 0.
-    #[test]
-    fn cp0_lo_oe_bulk_mrc_unknown_op2() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 0);
-        bus.sio.gpio_oe = 0x1234;
-        // MRC CP0, opc1=1, CRn=0, Rt=4, op2=1 (unknown), CRm=0.
-        let hw0: u16 = 0xEE30; // opc1=1, L=1
-        let hw1: u16 = (4u16 << 12) | (1u16 << 5) | 0x10;
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.regs.r[4], 0);
-    }
-
-    // CP0 LO_OE bulk MCR unknown op2 (ignored).
-    #[test]
-    fn cp0_lo_oe_bulk_mcr_unknown_op2() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 0);
-        bus.sio.gpio_oe = 0x0F0F;
-        cpu.regs.r[1] = 0xAAAA;
-        let hw0: u16 = 0xEE20; // opc1=1, L=0
-        let hw1: u16 = (1u16 << 12) | (5u16 << 5) | 0x10;
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(bus.sio.gpio_oe, 0x0F0F);
-    }
-
-    // CP0 LO_IN with MCR (silent NOP).
-    #[test]
-    fn cp0_lo_in_mcr_is_silent_nop() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 0);
-        cpu.regs.r[1] = 0x1234;
-        // MCR CP0, opc1=2, CRn=0, CRm=0 — MCR to IN bank, silent NOP.
-        let hw0: u16 = 0xEE40; // opc1=2, L=0
-        let hw1: u16 = (1u16 << 12) | 0x10;
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        // Nothing changes.
-        assert!(cpu.pending_fault.is_none());
-    }
-
-    // HI banks (opc1 = 4, 5, 6): MRC returns 0, MCR is a no-op.
-    #[test]
-    fn cp0_hi_bank_mrc_returns_zero() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 0);
-        cpu.regs.r[2] = 0xFFFF_FFFF;
-        // opc1=4 (HI OUT) MRC
-        let hw0: u16 = 0xEE90;
-        let hw1: u16 = (2u16 << 12) | 0x10;
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.regs.r[2], 0);
-    }
-
-    #[test]
-    fn cp0_hi_bank_mcr_is_noop() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 0);
-        cpu.regs.r[2] = 0xFFFF_FFFF;
-        // opc1=5 (HI OE) MCR
-        let hw0: u16 = 0xEEA0;
-        let hw1: u16 = (2u16 << 12) | 0x10;
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(bus.sio.gpio_oe, 0);
-    }
-
-    // CP0 unknown opc1 (3, 7): silent NOP.
-    #[test]
-    fn cp0_unknown_opc1_silent_nop() {
-        let (mut cpu, mut bus) = make_env();
-        enable_cp(&mut cpu, 0);
-        // opc1=3 (unknown)
-        let hw0: u16 = 0xEE60;
-        let hw1: u16 = 0x10;
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert!(cpu.pending_fault.is_none());
-    }
+    // CP0 (GPIO coprocessor) is covered in core/coprocessor.rs against the
+    // pico-sdk `hardware/gpio_coproc.h` encodings.
 
     // CP4/5 DCP CDP: all arithmetic, compare, convert, status ops.
     fn encode_cdp_dcp(opc1: u8, crn: u8, crd: u8, op2: u8, crm: u8) -> (u16, u16) {
@@ -19575,8 +19522,8 @@ mod stage7_coprocessor_coverage {
     }
 
     #[test]
-    fn cp7_canary_status_non_pc_rt_no_op() {
-        // Rt != 15 → the `(1, 0) if rt == 15` arm doesn't match → silent NOP.
+    fn cp7_canary_status_non_pc_rt_writes_bool() {
+        // Rt != 15 → the status lands in Rt as an RCP boolean; APSR untouched.
         let (mut cpu, mut bus) = make_env();
         enable_cp(&mut cpu, 7);
         bus.atomics.rcp_salt_set(0, 42);
@@ -19585,6 +19532,7 @@ mod stage7_coprocessor_coverage {
         let hw1: u16 = ((1u16 << 12) | (7u16 << 8)) | 0x10; // Rt=1
         cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
         assert_eq!(cpu.regs.xpsr, before);
+        assert_eq!(cpu.regs.r[1], 0xa500_a500);
     }
 
     #[test]
@@ -19632,9 +19580,9 @@ mod stage7_coprocessor_coverage {
     fn cp7_mcrr_unknown_opc1_silent_nop() {
         let (mut cpu, mut bus) = make_env();
         enable_cp(&mut cpu, 7);
-        // MCRR2 cp7 opc1=3 (unknown) — silent NOP.
+        // MCRR2 cp7 opc1=9 (unassigned) — silent NOP.
         let hw0: u16 = 0xFC40;
-        let hw1: u16 = (7u16 << 8) | (3u16 << 4);
+        let hw1: u16 = (7u16 << 8) | (9u16 << 4);
         cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
         assert!(cpu.pending_fault.is_none());
     }

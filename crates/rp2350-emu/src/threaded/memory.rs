@@ -196,6 +196,7 @@ impl SharedMemory {
     #[inline]
     fn is_xip_sram(addr: u32) -> bool {
         (XIP_SRAM_BASE..XIP_SRAM_BASE + XIP_SRAM_SIZE).contains(&addr)
+            || (0x13FF_C000..0x1400_0000).contains(&addr)
     }
 
     // ---------------------------------------------------------------
@@ -473,7 +474,7 @@ impl SharedMemory {
         if !Self::is_xip_sram(addr) {
             return 0;
         }
-        let idx = ((addr - XIP_SRAM_BASE) / 4) as usize;
+        let idx = ((addr & (XIP_SRAM_SIZE - 1)) / 4) as usize;
         self.xip_sram[idx].load(Relaxed)
     }
 
@@ -488,7 +489,7 @@ impl SharedMemory {
         if !Self::is_xip_sram(addr) {
             return 0;
         }
-        let idx = ((addr - XIP_SRAM_BASE) / 4) as usize;
+        let idx = ((addr & (XIP_SRAM_SIZE - 1)) / 4) as usize;
         let word = self.xip_sram[idx].load(Relaxed);
         (word >> ((addr & 3) * 8)) as u8
     }
@@ -498,7 +499,7 @@ impl SharedMemory {
         if !Self::is_xip_sram(addr) {
             return;
         }
-        let idx = ((addr - XIP_SRAM_BASE) / 4) as usize;
+        let idx = ((addr & (XIP_SRAM_SIZE - 1)) / 4) as usize;
         self.xip_sram[idx].store(val, Relaxed);
     }
 
@@ -507,7 +508,7 @@ impl SharedMemory {
         if !Self::is_xip_sram(addr) {
             return;
         }
-        let idx = ((addr - XIP_SRAM_BASE) / 4) as usize;
+        let idx = ((addr & (XIP_SRAM_SIZE - 1)) / 4) as usize;
         let shift = (addr & 2) * 8;
         let mask = 0xFFFFu32 << shift;
         let bits = (val as u32) << shift;
@@ -528,7 +529,7 @@ impl SharedMemory {
         if !Self::is_xip_sram(addr) {
             return;
         }
-        let idx = ((addr - XIP_SRAM_BASE) / 4) as usize;
+        let idx = ((addr & (XIP_SRAM_SIZE - 1)) / 4) as usize;
         let shift = (addr & 3) * 8;
         let mask = 0xFFu32 << shift;
         let bits = (val as u32) << shift;

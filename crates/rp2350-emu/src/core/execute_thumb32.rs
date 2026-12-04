@@ -790,8 +790,13 @@ impl CortexM33 {
             return 2;
         }
         if hw0 & 0xFFF0 == 0xE840 {
-            // TT family: hw1[15:12]=0xF, hw1[7:0]=0x00
-            if (hw1 >> 12) & 0xF == 0xF && hw1 & 0xFF == 0x00 {
+            // TT family (TT/TTT/TTA/TTAT): hw1[15:12]=0xF, hw1[5:0]=0,
+            // hw1[7]=A (query the Non-secure view), hw1[6]=T (unprivileged).
+            // A STREX can never match: its imm8 would be needed with
+            // Rt=PC, which is UNPREDICTABLE. The A/T variants currently
+            // return the same attribution as plain TT (see tech_debt.md);
+            // before this they fell through to STREX and wrote memory.
+            if (hw1 >> 12) & 0xF == 0xF && hw1 & 0x3F == 0x00 {
                 let rn = (hw0 & 0xF) as usize;
                 let rd = ((hw1 >> 8) & 0xF) as usize;
                 let addr = self.regs.r[rn];
@@ -828,6 +833,52 @@ impl CortexM33 {
         // LDREXB/STREXB pair at the same byte offset still round-trips,
         // and LDREXH at an odd-word offset (0x102) lines up with STREXH
         // at that same offset.
+        // ARMv8-M load-acquire / store-release (ARMv8-M ARM C2.4):
+        //   LDA{B,H}    E8Dn  Rt 1111 10sz 1111
+        //   LDAEX{B,H}  E8Dn  Rt 1111 11sz 1111
+        //   STL{B,H}    E8Cn  Rt 1111 10sz 1111
+        //   STLEX{B,H}  E8Cn  Rt 1111 11sz Rd
+        // sz: 00 byte, 01 halfword, 10 word. pico-sdk 2.x spin locks use
+        // LDAEXB/STREXB. The emulator is sequentially consistent, so the
+        // acquire/release ordering needs nothing beyond the plain access;
+        // the exclusive forms share the LDREX/STREX monitor.
+        if (hw0 & 0xFFE0) == 0xE8C0 && (hw1 >> 8) & 0xF == 0xF && hw1 & 0x80 != 0 {
+            let load = hw0 & 0x10 != 0;
+            let exclusive = hw1 & 0x40 != 0;
+            let sz = (hw1 >> 4) & 0x3;
+            let rn = (hw0 & 0xF) as usize;
+            let rt = ((hw1 >> 12) & 0xF) as usize;
+            let addr = self.regs.r[rn];
+            if load {
+                self.regs.r[rt] = match sz {
+                    0 => self.bus_read8(addr, bus) as u32,
+                    1 => self.bus_read16(addr, bus) as u32,
+                    _ => self.bus_read32(addr, bus),
+                };
+                if exclusive {
+                    self.exclusive_address = Some(addr & !3);
+                }
+                return 2;
+            }
+            let store = |cpu: &mut Self, bus: &mut B| match sz {
+                0 => cpu.bus_write8(addr, cpu.regs.r[rt] as u8, bus),
+                1 => cpu.bus_write16(addr, cpu.regs.r[rt] as u16, bus),
+                _ => cpu.bus_write32(addr, cpu.regs.r[rt], bus),
+            };
+            if exclusive {
+                let rd = (hw1 & 0xF) as usize;
+                if self.exclusive_address == Some(addr & !3) {
+                    store(self, bus);
+                    self.regs.r[rd] = 0;
+                } else {
+                    self.regs.r[rd] = 1;
+                }
+                self.exclusive_address = None;
+            } else {
+                store(self, bus);
+            }
+            return 2;
+        }
         if hw0 & 0xFFF0 == 0xE8D0 && (hw1 >> 4) & 0xFF == 0xF4 && hw1 & 0xF == 0xF {
             // LDREXB
             let rn = (hw0 & 0xF) as usize;

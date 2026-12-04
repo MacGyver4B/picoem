@@ -260,6 +260,48 @@ impl Bus {
         self.recompute_clock_tree();
     }
 
+    // --- BOOTRAM registers (0x400E_0800..0x400E_082B) ---
+    //
+    // pico-sdk `hardware/regs/bootram.h`: WRITE_ONCE0/1 OR writes into
+    // their contents; BOOTLOCK_STAT has 1 = unclaimed; reading BOOTLOCKn
+    // claims lock n and returns non-zero if this read got it, 0 if it
+    // was already claimed; writing BOOTLOCKn releases it. The pico-sdk
+    // runtime (`runtime_init_bootrom_locking_enable`, boot lock 7) spins
+    // on this. The 1 KB of bootram below 0x800 stays plain storage.
+    pub(crate) fn bootram_regs_read(&mut self, offset: u32) -> u32 {
+        match offset {
+            0x800 => self.bootram_write_once[0],
+            0x804 => self.bootram_write_once[1],
+            0x808 => self.bootlock_stat,
+            0x80C..=0x828 => {
+                let bit = 1u32 << ((offset - 0x80C) / 4);
+                if self.bootlock_stat & bit != 0 {
+                    self.bootlock_stat &= !bit;
+                    bit
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn bootram_regs_write(&mut self, offset: u32, val: u32, alias: u32) {
+        match offset {
+            0x800 | 0x804 => {
+                let mut v = 0;
+                crate::peripherals::apply_alias_rmw(&mut v, val, alias);
+                self.bootram_write_once[((offset - 0x800) / 4) as usize] |= v;
+            }
+            0x808 => {
+                crate::peripherals::apply_alias_rmw(&mut self.bootlock_stat, val, alias);
+                self.bootlock_stat &= 0xFF;
+            }
+            0x80C..=0x828 => self.bootlock_stat |= 1u32 << ((offset - 0x80C) / 4),
+            _ => {}
+        }
+    }
+
     // --- ROSC (0x400E8000) --- see LLD V2 §4.11
     //
     // Register layout (`rosc_regs` index → offset):

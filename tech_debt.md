@@ -2,6 +2,41 @@
 
 Items discovered during development that need addressing in later phases.
 
+## Flash boot through the real A4 bootrom — remaining gaps (2026-12-04, rp2350b-fixes)
+
+`crates/rp2350-emu/tests/bootrom_boot.rs` boots a plain pico-sdk 2.1.1
+image (`roms/rp2350/sdk_boot.bin`) from `reset()` through
+`bootrom-combined.bin` (A4, version 2.4) to `main()`. Fixed for that:
+TRNG `SW_RESET`/`RNG_ISR`/EHR_DATA1..5, per-core RCP sequence counter,
+RCP hardened booleans and the full assertion set (pico-sdk
+`hardware/rcp.h`), XIP CS0 offset for the `0x14..`/`0x1C..` windows, XIP
+SRAM at `0x13FF_C000`, BOOTRAM boot locks / WRITE_ONCE, TT-family decode
+(TTA was executed as STREX), ARMv8-M load-acquire/store-release, and CP0
+re-implemented after pico-sdk `hardware/gpio_coproc.h` (the old model took
+opc1 as the bank and CRn:CRm as the pin, and had no MCRR/MRRC).
+
+Still open, none of them needed by the test image:
+
+1. **TTA/TTT/TTAT** decode as TT but return the plain TT attribution; there
+   is one MPU, no separate Non-secure MPU (`0xE002_ED90`), and the IDAU
+   bits in `rp2350_idau` are invented. The bootrom only reaches its TTA
+   check on the NSBOOT (USB boot) path.
+2. **XIP `0x1C00_0000` scratchpad.** Without a flash image the first 16 KB
+   of `0x1C..` still act as RAM (legacy, used by `tests_narrow`); on
+   silicon that window is uncached flash. The XIP SRAM at `0x13FF_C000`
+   shares the same 16 KB. No XIP cache, no `ATRANS` address translation.
+3. **Threaded runtime:** BOOTRAM boot locks are Serial-only (the threaded
+   bus still reads them as plain storage = "claimed"), so pico-sdk images
+   with `PICO_BOOTROM_LOCKING_ENABLED` hang there in Threaded mode.
+4. **CPACR reset value** is `0x00F0_0000` (CP10/11 on); silicon resets to
+   0. The bootrom overwrites it, direct-boot callers may rely on it.
+5. **Pads/FUNCSEL:** SIO outputs reach the pins regardless of
+   `PADS_BANK0.ISO` and `IO_BANK0` FUNCSEL, so firmware that forgets
+   `gpio_set_function` still "works" in picoem.
+6. **RCP:** `canary_get` ignores the tag; operations before the salt is
+   seeded pass (silicon faults); `rcp_random_byte` is a xorshift, not the
+   delay PRNG; no random delays.
+
 ## OneROM PIO ServingOracle fire-32-a servable sweep accepted (2026-05-04, Stage 4C)
 
 **Status:** resolved for servable pin-pattern byte correctness. Stage 4A added

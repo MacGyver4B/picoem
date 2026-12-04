@@ -1576,7 +1576,7 @@ fn is_boot_ram_addr(addr: u32) -> bool {
 /// (`0x1C00_0000..0x1C00_4000`). Mirrors `Bus::is_xip_sram`.
 #[inline]
 fn is_xip_sram_addr(addr: u32) -> bool {
-    (0x1C00_0000..0x1C00_4000).contains(&addr)
+    (0x1C00_0000..0x1C00_4000).contains(&addr) || (0x13FF_C000..0x1400_0000).contains(&addr)
 }
 
 /// SYSINFO (0x4000_0000) — read-only. Mirrors `Bus::sysinfo_read`.

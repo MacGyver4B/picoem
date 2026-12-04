@@ -1,5 +1,16 @@
 use super::{CoreBus, CortexM33, Fault};
-use crate::sio::Sio;
+
+/// RCP hardened boolean "true" (pico-sdk `RCP_MASK_TRUE`).
+pub(crate) const RCP_TRUE: u32 = 0xa500_a500;
+/// RCP hardened boolean "false" (pico-sdk `RCP_MASK_FALSE`).
+pub(crate) const RCP_FALSE: u32 = 0x00c3_00c3;
+/// `rcp_ivalid` parity target (pico-sdk `RCP_MASK_INTXOR`).
+pub(crate) const RCP_INTXOR: u32 = 0x9600_9600;
+
+#[inline]
+fn rcp_bool_valid(v: u32) -> bool {
+    v == RCP_TRUE || v == RCP_FALSE
+}
 
 impl CortexM33 {
     /// Top-level coprocessor dispatch.
@@ -32,223 +43,132 @@ impl CortexM33 {
         }
     }
 
-    /// CP0 (GPIOC): GPIO coprocessor — SDK-emitted ops wired to SIO fast-path
-    /// and `Bus.gpio_in`. See `cp0_mcr_mrc_family` for the encoding table.
-    fn cp0_gpioc<B: CoreBus>(&mut self, hw0: u16, hw1: u16, bus: &mut B) -> u32 {
-        let is_mrc_mcr = (hw0 >> 12) & 0xF == 0xE && hw1 & (1 << 4) != 0;
-        if is_mrc_mcr {
-            self.cp0_mcr_mrc_family(hw0, hw1, bus)
-        } else {
-            1 // CDP not used by CP0 — silent NOP, match existing stub style.
-        }
-    }
-
-    /// CP0 MCR/MRC dispatch — matches HLD §C.1 / Pico SDK `hardware_gpio.h`.
+    /// CP0 (GPIOC): GPIO coprocessor, encodings from pico-sdk
+    /// `hardware/gpio_coproc.h` (RP2350 datasheet §3.7.5). CRn and opc2
+    /// are always 0; CRm selects the SIO register, opc1 the operation:
     ///
-    /// Thumb-32 MCR/MRC encoding:
-    /// - hw0 = `1110 1110 opc1[3] L CRn[4]` (L=0 MCR, L=1 MRC)
-    /// - hw1 = `Rt[4] coproc[4] opc2[3] 1 CRm[4]`
+    /// | CRm | register            | | MCR opc1 | operation (Rt)        |
+    /// |-----|---------------------|-|----------|-----------------------|
+    /// | 0/1 | GPIO_OUT lo / hi    | | 0..3     | put/xor/set/clr value |
+    /// | 4/5 | GPIO_OE  lo / hi    | | 5..7     | xor/set/clr bit Rt    |
+    /// | 8/9 | GPIO_IN  lo / hi    | | (MRC 0)  | read the register     |
     ///
-    /// The SDK uses `opc1` to select the bank (OUT/OE/IN × LO/HI) and then
-    /// discriminates **bulk vs per-bit** by the `(CRn, CRm)` pair:
-    ///   - `(CRn=0, CRm=0)` → bulk bank op; op2 selects get/put/set/clr/xor.
-    ///   - otherwise → per-bit op on `pin = (CRn<<4)|CRm`; op2 selects the op.
+    /// MCRR (CRm 0 = OUT, 4 = OE): opc1 0..3 put/xor/set/clr with Rt =
+    /// lo, Rt2 = hi word; 4 = bit put (Rt = pin, Rt2 = value); 5..7 =
+    /// xor/set/clr pin Rt if Rt2 is true; 8..11 = put/xor/set/clr Rt into
+    /// register index Rt2 (0 = lo, 1 = hi). MRRC opc1 0 (CRm 0/4/8)
+    /// reads lo into Rt and hi into Rt2. Pins 0..63; the SIO masks what
+    /// the package lacks.
     ///
-    /// Bank mapping (RP2354A is 30-pin, HI bank is RAZ/WI):
-    ///
-    /// | opc1 | Bank              |
-    /// |------|-------------------|
-    /// |  0   | LO OUT (GPIO_OUT, pins 0..29)  |
-    /// |  1   | LO OE  (GPIO_OE,  pins 0..29)  |
-    /// |  2   | LO IN  (GPIO_IN,  pins 0..29)  |
-    /// |  4   | HI OUT (pins 30..47 — RAZ/WI)  |
-    /// |  5   | HI OE  (pins 30..47 — RAZ/WI)  |
-    /// |  6   | HI IN  (pins 30..47 — RAZ)     |
-    ///
-    /// Per-bit op2 selection (when CRn or CRm is non-zero):
-    /// `op2=0` → `_get` (MRC), `op2=4` → `_put` (MCR Rt[0]),
-    /// `op2=5` → `_set`, `op2=6` → `_clr`, `op2=7` → `_xor`.
-    ///
-    /// Bulk op2 selection (when CRn=0 and CRm=0):
-    /// MRC `op2=0` → `_get`. MCR `op2=0` → `_put`, `op2=1` → `_set`,
-    /// `op2=2` → `_clr`, `op2=3` → `_xor`.
-    ///
-    /// Examples matching HLD §C.1:
-    ///   `gpioc_lo_out_get()` = MRC CP0, opc1=0, CRn=0, CRm=0, op2=0.
-    ///   `gpioc_hi_out_get()` = MRC CP0, opc1=4, CRn=0, CRm=0, op2=0.
-    ///   `gpioc_bit_out_get(pin)` = MRC CP0, opc1=0, CRn=pin_hi, CRm=pin_lo, op2=0.
-    ///
-    /// Note: pin 0 has (CRn=0, CRm=0), which collides with the bulk encoding.
-    /// Per HLD, pin 0 per-bit ops are unreachable by this scheme; firmware
-    /// uses the bulk mask path for pin 0. Matches Pico SDK behavior.
-    ///
-    /// Undefined op2 on MRC reads as 0; undefined op2 on MCR is silent NOP.
+    /// Every operation is performed as the equivalent SIO register access
+    /// (`0xD000_0000 + GPIO_*`), so it matches the memory-mapped path on
+    /// both packages, GPIO_HI included. Unknown encodings are silent NOPs.
     /// Cycle cost: 1.
-    fn cp0_mcr_mrc_family<B: CoreBus>(&mut self, hw0: u16, hw1: u16, bus: &mut B) -> u32 {
-        let is_mrc = (hw0 >> 4) & 1 != 0; // L bit
-        let opc1 = ((hw0 >> 5) & 0x7) as u8;
-        let crn = (hw0 & 0xF) as u8;
-        let crm = (hw1 & 0xF) as u8;
-        let op2 = ((hw1 >> 5) & 0x7) as u8;
+    fn cp0_gpioc<B: CoreBus>(&mut self, hw0: u16, hw1: u16, bus: &mut B) -> u32 {
+        const SIO: u32 = 0xD000_0000;
+        let core = self.core_id;
+        let read = |bus: &mut B, off: u32| bus.read32(SIO + off, core);
+        // write `val` to register kind (OUT=0x10 / OE=0x30) with op
+        // (0 put, 1 xor, 2 set, 3 clr), lo or hi half
+        let write = |bus: &mut B, kind: u32, op: u32, hi: bool, val: u32| {
+            let op_off = match op {
+                0 => 0x00,
+                1 => 0x18,
+                2 => 0x08,
+                _ => 0x10,
+            };
+            bus.write32(SIO + kind + op_off + if hi { 4 } else { 0 }, val, core);
+        };
+        let bit = |bus: &mut B, kind: u32, op: u32, pin: u32| {
+            let pin = pin & 63;
+            write(bus, kind, op, pin >= 32, 1u32 << (pin & 31));
+        };
         let rt = ((hw1 >> 12) & 0xF) as usize;
-        let is_bulk = crn == 0 && crm == 0;
-
-        match opc1 {
-            // ---- LO banks (pins 0..29) ----
-            0 => self.cp0_lo_out(bus, is_mrc, is_bulk, crn, crm, op2, rt),
-            1 => self.cp0_lo_oe(bus, is_mrc, is_bulk, crn, crm, op2, rt),
-            2 => self.cp0_lo_in(bus, is_mrc, is_bulk, crn, crm, rt),
-            // ---- HI banks (pins 30..47) — RP2354A has no pins here.
-            // Reads RAZ, writes WI. Preserve any Rt value on MRC by writing 0;
-            // no SIO mutation on MCR. The is_mrc=false case (i.e. MCR) falls
-            // through to the silent-NOP catch-all.
-            4..=6 if is_mrc => {
-                self.regs.r[rt] = 0;
+        let crm = (hw1 & 0xF) as u32;
+        match hw0 >> 8 {
+            0xEE | 0xFE if hw1 & 0x10 != 0 => {
+                let is_mrc = hw0 & 0x10 != 0;
+                let opc1 = ((hw0 >> 5) & 0x7) as u32;
+                if (hw0 & 0xF) != 0 || (hw1 >> 5) & 0x7 != 0 {
+                    return 1; // CRn / opc2 must be 0
+                }
+                if is_mrc {
+                    let off = match crm {
+                        0 => 0x10, // GPIO_OUT
+                        1 => 0x14, // GPIO_HI_OUT
+                        4 => 0x30, // GPIO_OE
+                        5 => 0x34, // GPIO_HI_OE
+                        8 => 0x04, // GPIO_IN
+                        9 => 0x08, // GPIO_HI_IN
+                        _ => return 1,
+                    };
+                    if opc1 == 0 && rt != 15 {
+                        self.regs.r[rt] = read(bus, off);
+                    }
+                    return 1;
+                }
+                let (kind, hi) = match crm {
+                    0 => (0x10, false),
+                    1 => (0x10, true),
+                    4 => (0x30, false),
+                    5 => (0x30, true),
+                    _ => return 1,
+                };
+                let v = self.regs.r[rt];
+                match opc1 {
+                    0..=3 => write(bus, kind, opc1, hi, v),
+                    // bit ops only exist on CRm 0 (OUT) / 4 (OE)
+                    5 if !hi => bit(bus, kind, 1, v),
+                    6 if !hi => bit(bus, kind, 2, v),
+                    7 if !hi => bit(bus, kind, 3, v),
+                    _ => {}
+                }
             }
-            _ => {} // unknown opc1 / MCR to HI bank -> silent NOP
+            0xEC | 0xFC => {
+                let is_mrrc = hw0 & 0x10 != 0;
+                let opc1 = ((hw1 >> 4) & 0xF) as u32;
+                let rt2 = (hw0 & 0xF) as usize;
+                if is_mrrc {
+                    let (lo, hi) = match (opc1, crm) {
+                        (0, 0) => (0x10, 0x14),
+                        (0, 4) => (0x30, 0x34),
+                        (0, 8) => (0x04, 0x08),
+                        _ => return 1,
+                    };
+                    let lo = read(bus, lo);
+                    let hi = read(bus, hi);
+                    if rt != 15 {
+                        self.regs.r[rt] = lo;
+                    }
+                    if rt2 != 15 {
+                        self.regs.r[rt2] = hi;
+                    }
+                    return 1;
+                }
+                let kind = match crm {
+                    0 => 0x10,
+                    4 => 0x30,
+                    _ => return 1,
+                };
+                let a = self.regs.r[rt];
+                let b = self.regs.r[rt2];
+                match opc1 {
+                    0..=3 => {
+                        write(bus, kind, opc1, false, a);
+                        write(bus, kind, opc1, true, b);
+                    }
+                    // bit put: set or clear pin a after value b
+                    4 => bit(bus, kind, if b & 1 != 0 { 2 } else { 3 }, a),
+                    5..=7 if b & 1 != 0 => bit(bus, kind, opc1 - 4, a),
+                    5..=7 => {}
+                    // indexed: value a into register b (0 lo, 1 hi)
+                    8..=11 if b <= 1 => write(bus, kind, opc1 - 8, b == 1, a),
+                    _ => {}
+                }
+            }
+            _ => {} // CDP: not used by CP0
         }
         1
-    }
-
-    /// LO OUT bank (opc1=0): bulk lo_out when (CRn=0,CRm=0), else per-bit on pin.
-    fn cp0_lo_out<B: CoreBus>(
-        &mut self,
-        bus: &mut B,
-        is_mrc: bool,
-        is_bulk: bool,
-        crn: u8,
-        crm: u8,
-        op2: u8,
-        rt: usize,
-    ) {
-        if is_bulk {
-            if is_mrc {
-                // op2=0 is the documented get; other op2 treated as NOP read 0.
-                self.regs.r[rt] = if op2 == 0 {
-                    bus.gpio_read_out() & Sio::PIN_MASK
-                } else {
-                    0
-                };
-            } else {
-                let v = self.regs.r[rt] & Sio::PIN_MASK;
-                match op2 {
-                    0 => bus.gpio_write_out(v),
-                    1 => bus.gpio_set_out(v),
-                    2 => bus.gpio_clear_out(v),
-                    3 => bus.gpio_xor_out(v),
-                    _ => {}
-                }
-            }
-        } else {
-            let pin = (crn << 4) | crm;
-            if is_mrc {
-                // Per-bit read: pin >= 30 masks to 0 (parity with
-                // `Sio::gpio_bit_out_get`).
-                let v = if op2 == 0 && pin < 30 {
-                    (bus.gpio_read_out() >> pin) & 1 != 0
-                } else {
-                    false
-                };
-                self.regs.r[rt] = v as u32;
-            } else if pin < 30 {
-                let mask = 1u32 << pin;
-                match op2 {
-                    4 => {
-                        if self.regs.r[rt] & 1 != 0 {
-                            bus.gpio_set_out(mask);
-                        } else {
-                            bus.gpio_clear_out(mask);
-                        }
-                    }
-                    5 => bus.gpio_set_out(mask),
-                    6 => bus.gpio_clear_out(mask),
-                    7 => bus.gpio_xor_out(mask),
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    /// LO OE bank (opc1=1): bulk lo_oe when (CRn=0,CRm=0), else per-bit on pin.
-    fn cp0_lo_oe<B: CoreBus>(
-        &mut self,
-        bus: &mut B,
-        is_mrc: bool,
-        is_bulk: bool,
-        crn: u8,
-        crm: u8,
-        op2: u8,
-        rt: usize,
-    ) {
-        if is_bulk {
-            if is_mrc {
-                self.regs.r[rt] = if op2 == 0 {
-                    bus.gpio_read_oe() & Sio::PIN_MASK
-                } else {
-                    0
-                };
-            } else {
-                let v = self.regs.r[rt] & Sio::PIN_MASK;
-                match op2 {
-                    0 => bus.gpio_write_oe(v),
-                    1 => bus.gpio_set_oe(v),
-                    2 => bus.gpio_clear_oe(v),
-                    3 => bus.gpio_xor_oe(v),
-                    _ => {}
-                }
-            }
-        } else {
-            let pin = (crn << 4) | crm;
-            if is_mrc {
-                let v = if op2 == 0 && pin < 30 {
-                    (bus.gpio_read_oe() >> pin) & 1 != 0
-                } else {
-                    false
-                };
-                self.regs.r[rt] = v as u32;
-            } else if pin < 30 {
-                let mask = 1u32 << pin;
-                match op2 {
-                    4 => {
-                        if self.regs.r[rt] & 1 != 0 {
-                            bus.gpio_set_oe(mask);
-                        } else {
-                            bus.gpio_clear_oe(mask);
-                        }
-                    }
-                    5 => bus.gpio_set_oe(mask),
-                    6 => bus.gpio_clear_oe(mask),
-                    7 => bus.gpio_xor_oe(mask),
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    /// LO IN bank (opc1=2, read-only): bulk lo_in_get when (CRn=0,CRm=0),
-    /// else per-bit in on pin. Source is `bus.gpio_read_in()`. MCR is a silent NOP.
-    fn cp0_lo_in<B: CoreBus>(
-        &mut self,
-        bus: &mut B,
-        is_mrc: bool,
-        is_bulk: bool,
-        crn: u8,
-        crm: u8,
-        rt: usize,
-    ) {
-        if !is_mrc {
-            return; // writes to the input bank are undefined -> silent NOP.
-        }
-        if is_bulk {
-            self.regs.r[rt] = bus.gpio_read_in() & Sio::PIN_MASK;
-        } else {
-            let pin = (crn << 4) | crm;
-            self.regs.r[rt] = if pin < 30 {
-                (bus.gpio_read_in() >> pin) & 1
-            } else {
-                0
-            };
-        }
     }
 
     /// CP4/5 (DCP): Double-precision coprocessor (Phase 7 Stage D).
@@ -583,15 +503,33 @@ impl CortexM33 {
                     // with the same tag and relies only on consistency).
                     self.regs.r[rt] = self.atomics.rcp_salt_load(core) ^ 0xDEAD_BEEF;
                 }
-                (1, 0) if rt == 15 => {
-                    // rcp_canary_status pc: write NZCV to APSR.
-                    // N = salt_valid[core]; Z=0, C=0, V=0.
-                    let n = if self.atomics.rcp_salt_is_valid(core) {
-                        1u32 << 31
+                (1, 0) => {
+                    // rcp_canary_status: RCP_TRUE if this core's salt is
+                    // initialised, else RCP_FALSE. With Rt = pc the top
+                    // nibble goes to APSR.NZCV, so "initialised" reads as
+                    // NZCV = 1010 (the bootrom tests N with `bmi`).
+                    let v = if self.atomics.rcp_salt_is_valid(core) {
+                        RCP_TRUE
                     } else {
-                        0
+                        RCP_FALSE
                     };
-                    self.regs.xpsr = (self.regs.xpsr & 0x0FFF_FFFF) | n;
+                    if rt == 15 {
+                        self.regs.xpsr = (self.regs.xpsr & 0x0FFF_FFFF) | (v & 0xF000_0000);
+                    } else {
+                        self.regs.r[rt] = v;
+                    }
+                }
+                (2, 0) if rt != 15 => {
+                    // rcp_random_byte: 8-bit value from the salt-seeded
+                    // delay PRNG. Modelled as a xorshift of salt and the
+                    // core's cycle count — software may only rely on it
+                    // being a byte.
+                    let mut x =
+                        self.atomics.rcp_salt_load(core) ^ (self.cycles as u32) ^ 0x9E37_79B9;
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    self.regs.r[rt] = x & 0xFF;
                 }
                 _ => {} // unrecognized MRC: silent NOP
             }
@@ -616,30 +554,27 @@ impl CortexM33 {
                     self.pending_fault = Some(Fault::Nmi);
                 }
             }
-            (1, 0) => {
-                // rcp_bvalid Rt — assert Rt ∈ {0, 1}.
-                let v = self.regs.r[rt];
-                if v > 1 {
-                    self.pending_fault = Some(Fault::Nmi);
-                }
-            }
-            // rcp_btrue Rt — assert Rt == 1.
-            (2, 0) if self.regs.r[rt] != 1 => {
+            // rcp_bvalid Rt — assert Rt is RCP_TRUE or RCP_FALSE.
+            (1, 0) if !rcp_bool_valid(self.regs.r[rt]) => {
                 self.pending_fault = Some(Fault::Nmi);
             }
-            // rcp_bfalse Rt — assert Rt == 0.
-            (3, 1) if self.regs.r[rt] != 0 => {
+            // rcp_btrue Rt — assert Rt == RCP_TRUE.
+            (2, 0) if self.regs.r[rt] != RCP_TRUE => {
+                self.pending_fault = Some(Fault::Nmi);
+            }
+            // rcp_bfalse Rt — assert Rt == RCP_FALSE.
+            (3, 1) if self.regs.r[rt] != RCP_FALSE => {
                 self.pending_fault = Some(Fault::Nmi);
             }
             (4, 0) => {
                 // rcp_count_init imm — set the redundancy counter to imm.
                 self.atomics
-                    .rcp_count_set(((crn as u32) << 4) | (crm as u32));
+                    .rcp_count_set(core, ((crn as u32) << 4) | (crm as u32));
             }
             (5, 1) => {
                 // rcp_count_check imm — assert counter == imm, then increment.
                 let expected = ((crn as u32) << 4) | (crm as u32);
-                if self.atomics.rcp_count_check(expected).is_err() {
+                if self.atomics.rcp_count_check(core, expected).is_err() {
                     self.pending_fault = Some(Fault::Nmi);
                 }
             }
@@ -685,12 +620,25 @@ impl CortexM33 {
         let rt = ((hw1 >> 12) & 0xF) as usize;
         let rt2 = (hw0 & 0xF) as usize;
 
+        // Two-operand assertions, encodings from pico-sdk `hardware/rcp.h`.
+        let a = self.regs.r[rt];
+        let b = self.regs.r[rt2];
+        let ok = match opc1 {
+            0 => Some(rcp_bool_valid(a) && rcp_bool_valid(b)), // rcp_b2valid
+            1 => Some(a == RCP_TRUE && b == RCP_TRUE),         // rcp_b2and
+            2 => Some(rcp_bool_valid(a) && rcp_bool_valid(b) && (a == RCP_TRUE || b == RCP_TRUE)), // rcp_b2or
+            3 => Some(rcp_bool_valid(a ^ b)), // rcp_bxorvalid (b = mask)
+            4 => Some(a ^ b == RCP_TRUE),     // rcp_bxortrue
+            5 => Some(a ^ b == RCP_FALSE),    // rcp_bxorfalse
+            6 => Some(a ^ b == RCP_INTXOR),   // rcp_ivalid (b = parity)
+            7 => Some(a == b),                // rcp_iequal
+            _ => None,
+        };
+        if ok == Some(false) {
+            self.pending_fault = Some(Fault::Nmi);
+        }
+
         match opc1 {
-            // rcp_iequal Rt, Rt2 — assert Rt == Rt2 (bootrom 0xFC4x_x770).
-            // Equal case (assertion holds) falls through to the catch-all.
-            7 if self.regs.r[rt] != self.regs.r[rt2] => {
-                self.pending_fault = Some(Fault::Nmi);
-            }
             8 => {
                 match crm {
                     0 => {
@@ -705,9 +653,7 @@ impl CortexM33 {
                 }
             }
             _ => {
-                // rcp_b2valid, rcp_bxortrue, rcp_bxorfalse, rcp_ivalid:
-                // bootrom uses these sparingly; silent NOP matches existing
-                // stub behavior (HLD §8.4 skip list).
+                // opc1 0..=7: assertions handled above. Others: silent NOP.
             }
         }
         1
@@ -716,8 +662,7 @@ impl CortexM33 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
-
+    use super::{RCP_FALSE, RCP_INTXOR, RCP_TRUE};
     use crate::bus::Bus;
     use crate::core::CortexM33;
     use crate::core::Fault;
@@ -760,11 +705,6 @@ mod tests {
             | 0x10
             | (crm as u16 & 0xF);
         (hw0, hw1)
-    }
-
-    /// Split a pin number into (CRn=pin_hi, CRm=pin_lo).
-    fn pin_split(pin: u8) -> (u8, u8) {
-        ((pin >> 4) & 0xF, pin & 0xF)
     }
 
     /// Set CPACR to enable a given coprocessor (full access = 0b11).
@@ -844,365 +784,153 @@ mod tests {
         assert!(cpu.pending_fault.is_none());
     }
 
-    // ---- CP0 GPIOC tests (Phase 7 Stage C) ----
+    // ---- CP0 GPIOC tests: encodings from pico-sdk hardware/gpio_coproc.h ----
 
-    /// Baseline cycle-count assertion — replaces the old "returns 0" stub test
-    /// per HLD §10 test impact table. New contract: CP0 MRC reads actual SIO
-    /// state, and returns cycle count 1.
-    #[test]
-    fn test_cp0_gpioc_read_matches_sio() {
+    fn gpioc_env() -> (CortexM33, Bus) {
         let mut cpu = CortexM33::for_test(0);
-        let mut bus = Bus::default();
+        let bus = Bus::default();
         enable_cp(&mut cpu, 0);
-
-        // Seed SIO gpio_out via direct field access, then read via CP0.
-        bus.sio.gpio_out = 0x12345678 & 0x3FFF_FFFF;
-        // HLD §C.1: gpioc_lo_out_get = MRC CP0, opc1=0, CRn=0, CRm=0, op2=0.
-        let (hw0, hw1) = encode_mrc_full(0, 0, 0, 3, 0, 0); // lo_out_get -> r3
-        let cycles = cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-
-        assert_eq!(cycles, 1);
-        assert_eq!(cpu.regs.r[3], bus.sio.gpio_out);
-        assert!(cpu.pending_fault.is_none());
+        (cpu, bus)
     }
 
-    // --- Per-bit GPIO_OUT ops ---
+    fn gpioc_mcr(cpu: &mut CortexM33, bus: &mut Bus, opc1: u8, rt: u8, crm: u8) {
+        let (hw0, hw1) = encode_mcr_full(0, opc1, 0, rt, 0, crm);
+        assert_eq!(cpu.thumb32_coprocessor(hw0, hw1, bus), 1);
+    }
 
-    #[test]
-    fn test_cp0_bit_out_set() {
-        let mut cpu = CortexM33::for_test(0);
-        let mut bus = Bus::default();
-        enable_cp(&mut cpu, 0);
-
-        let pin = 5u8;
-        let (crn, crm) = pin_split(pin);
-        let (hw0, hw1) = encode_mcr_full(0, 0, crn, 0, 5, crm);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(bus.sio.gpio_out, 1 << pin);
+    fn gpioc_mcrr(cpu: &mut CortexM33, bus: &mut Bus, opc1: u8, rt: u8, rt2: u8, crm: u8) {
+        let hw0: u16 = 0xEC40 | rt2 as u16;
+        let hw1: u16 = ((rt as u16) << 12) | ((opc1 as u16) << 4) | crm as u16;
+        assert_eq!(cpu.thumb32_coprocessor(hw0, hw1, bus), 1);
     }
 
     #[test]
-    fn test_cp0_bit_out_clr() {
-        let mut cpu = CortexM33::for_test(0);
-        let mut bus = Bus::default();
-        enable_cp(&mut cpu, 0);
-        bus.sio.gpio_out = 0x0000_00FF;
-
-        let pin = 3u8;
-        let (crn, crm) = pin_split(pin);
-        let (hw0, hw1) = encode_mcr_full(0, 0, crn, 0, 6, crm);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(bus.sio.gpio_out, 0xF7);
+    fn test_cp0_word_ops_out_and_oe() {
+        let (mut cpu, mut bus) = gpioc_env();
+        cpu.regs.r[1] = 0x0000_F0F0;
+        gpioc_mcr(&mut cpu, &mut bus, 0, 1, 0); // gpioc_lo_out_put
+        assert_eq!(bus.sio.gpio_out, 0x0000_F0F0);
+        cpu.regs.r[1] = 0x0000_000F;
+        gpioc_mcr(&mut cpu, &mut bus, 2, 1, 0); // lo_out_set
+        assert_eq!(bus.sio.gpio_out, 0x0000_F0FF);
+        cpu.regs.r[1] = 0x0000_00F0;
+        gpioc_mcr(&mut cpu, &mut bus, 3, 1, 0); // lo_out_clr
+        assert_eq!(bus.sio.gpio_out, 0x0000_F00F);
+        cpu.regs.r[1] = 0x0000_FFFF;
+        gpioc_mcr(&mut cpu, &mut bus, 1, 1, 0); // lo_out_xor
+        assert_eq!(bus.sio.gpio_out, 0x0000_0FF0);
+        cpu.regs.r[1] = 0x0000_0101;
+        gpioc_mcr(&mut cpu, &mut bus, 0, 1, 4); // lo_oe_put
+        assert_eq!(bus.sio.gpio_oe, 0x0000_0101);
+        cpu.regs.r[1] = 0x0000_8000;
+        gpioc_mcr(&mut cpu, &mut bus, 0, 1, 1); // hi_out_put (GPIO 47)
+        gpioc_mcr(&mut cpu, &mut bus, 2, 1, 5); // hi_oe_set
+        assert_eq!(bus.sio.gpio_hi_out & 0xFFFF, 0x8000);
+        assert_eq!(bus.sio.gpio_hi_oe & 0xFFFF, 0x8000);
     }
 
     #[test]
-    fn test_cp0_bit_out_xor() {
-        let mut cpu = CortexM33::for_test(0);
-        let mut bus = Bus::default();
-        enable_cp(&mut cpu, 0);
-        bus.sio.gpio_out = 0b1010;
-
-        let pin = 1u8;
-        let (crn, crm) = pin_split(pin);
-        let (hw0, hw1) = encode_mcr_full(0, 0, crn, 0, 7, crm);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(bus.sio.gpio_out, 0b1000);
-    }
-
-    #[test]
-    fn test_cp0_bit_out_put() {
-        let mut cpu = CortexM33::for_test(0);
-        let mut bus = Bus::default();
-        enable_cp(&mut cpu, 0);
-
-        let pin = 7u8;
-        let (crn, crm) = pin_split(pin);
-
-        // Put 1 into pin 7.
-        cpu.regs.r[2] = 1;
-        let (hw0, hw1) = encode_mcr_full(0, 0, crn, 2, 4, crm);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(bus.sio.gpio_out, 1 << pin);
-
-        // Put 0 into pin 7.
-        cpu.regs.r[2] = 0;
-        let (hw0, hw1) = encode_mcr_full(0, 0, crn, 2, 4, crm);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
+    fn test_cp0_bit_ops() {
+        let (mut cpu, mut bus) = gpioc_env();
+        cpu.regs.r[0] = 25;
+        gpioc_mcr(&mut cpu, &mut bus, 6, 0, 0); // gpioc_bit_out_set(25)
+        gpioc_mcr(&mut cpu, &mut bus, 6, 0, 4); // gpioc_bit_oe_set(25)
+        assert_eq!(bus.sio.gpio_out, 1 << 25);
+        assert_eq!(bus.sio.gpio_oe, 1 << 25);
+        gpioc_mcr(&mut cpu, &mut bus, 5, 0, 0); // bit_out_xor
         assert_eq!(bus.sio.gpio_out, 0);
+        gpioc_mcr(&mut cpu, &mut bus, 5, 0, 0);
+        gpioc_mcr(&mut cpu, &mut bus, 7, 0, 0); // bit_out_clr
+        assert_eq!(bus.sio.gpio_out, 0);
+        cpu.regs.r[0] = 40; // upper bank
+        gpioc_mcr(&mut cpu, &mut bus, 6, 0, 0);
+        assert_eq!(bus.sio.gpio_hi_out & 0xFFFF, 1 << 8);
     }
 
     #[test]
-    fn test_cp0_bit_out_get() {
-        let mut cpu = CortexM33::for_test(0);
-        let mut bus = Bus::default();
-        enable_cp(&mut cpu, 0);
-
-        bus.sio.gpio_out = 1 << 9 | 1 << 15;
-
-        // Read pin 9 -> 1.
-        let (crn, crm) = pin_split(9);
-        let (hw0, hw1) = encode_mrc_full(0, 0, crn, 4, 0, crm);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.regs.r[4], 1);
-
-        // Read pin 10 -> 0.
-        let (crn, crm) = pin_split(10);
-        let (hw0, hw1) = encode_mrc_full(0, 0, crn, 5, 0, crm);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.regs.r[5], 0);
-    }
-
-    // --- Per-bit GPIO_OE ops ---
-
-    #[test]
-    fn test_cp0_bit_oe_set_clr_xor_put_get() {
-        let mut cpu = CortexM33::for_test(0);
-        let mut bus = Bus::default();
-        enable_cp(&mut cpu, 0);
-
-        let pin = 12u8;
-        let (crn, crm) = pin_split(pin);
-
-        // set
-        let (hw0, hw1) = encode_mcr_full(0, 1, crn, 0, 5, crm);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(bus.sio.gpio_oe, 1 << pin);
-
-        // get -> r6 = 1
-        let (hw0, hw1) = encode_mrc_full(0, 1, crn, 6, 0, crm);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.regs.r[6], 1);
-
-        // xor -> clears
-        let (hw0, hw1) = encode_mcr_full(0, 1, crn, 0, 7, crm);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(bus.sio.gpio_oe, 0);
-
-        // put 1
-        cpu.regs.r[7] = 1;
-        let (hw0, hw1) = encode_mcr_full(0, 1, crn, 7, 4, crm);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(bus.sio.gpio_oe, 1 << pin);
-
-        // clr
-        let (hw0, hw1) = encode_mcr_full(0, 1, crn, 0, 6, crm);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(bus.sio.gpio_oe, 0);
-    }
-
-    // --- Bulk GPIO_OUT ops ---
-
-    #[test]
-    fn test_cp0_lo_out_put_then_get() {
-        let mut cpu = CortexM33::for_test(0);
-        let mut bus = Bus::default();
-        enable_cp(&mut cpu, 0);
-
-        cpu.regs.r[1] = 0x1234_5678;
-        // HLD §C.1: lo_out_put = MCR CP0, opc1=0, CRn=0, CRm=0, op2=0.
-        let (hw0, hw1) = encode_mcr_full(0, 0, 0, 1, 0, 0);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        // Value masked to 30 pins.
-        assert_eq!(bus.sio.gpio_out, 0x1234_5678 & 0x3FFF_FFFF);
-
-        // Read back: lo_out_get = MRC CP0, opc1=0, CRn=0, CRm=0, op2=0.
-        let (hw0, hw1) = encode_mrc_full(0, 0, 0, 2, 0, 0);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.regs.r[2], 0x1234_5678 & 0x3FFF_FFFF);
+    fn test_cp0_mcrr_forms() {
+        let (mut cpu, mut bus) = gpioc_env();
+        // gpioc_bit_out_put(25, 1) / gpioc_bit_oe_put(25, 1): pin in Rt,
+        // value in Rt2 — what pico-sdk gpio_put/gpio_set_dir emit.
+        cpu.regs.r[3] = 25;
+        cpu.regs.r[2] = 1;
+        gpioc_mcrr(&mut cpu, &mut bus, 4, 3, 2, 4);
+        gpioc_mcrr(&mut cpu, &mut bus, 4, 3, 2, 0);
+        assert_eq!(bus.sio.gpio_oe, 1 << 25);
+        assert_eq!(bus.sio.gpio_out, 1 << 25);
+        cpu.regs.r[2] = 0;
+        gpioc_mcrr(&mut cpu, &mut bus, 4, 3, 2, 0);
+        assert_eq!(bus.sio.gpio_out, 0);
+        // conditional set2: value 0 does nothing, 1 sets
+        gpioc_mcrr(&mut cpu, &mut bus, 6, 3, 2, 0);
+        assert_eq!(bus.sio.gpio_out, 0);
+        cpu.regs.r[2] = 1;
+        gpioc_mcrr(&mut cpu, &mut bus, 6, 3, 2, 0);
+        assert_eq!(bus.sio.gpio_out, 1 << 25);
+        // hilo put: Rt = lo, Rt2 = hi
+        cpu.regs.r[4] = 0x0000_00AA;
+        cpu.regs.r[5] = 0x0000_0001;
+        gpioc_mcrr(&mut cpu, &mut bus, 0, 4, 5, 0);
+        assert_eq!(bus.sio.gpio_out, 0xAA);
+        assert_eq!(bus.sio.gpio_hi_out & 0xFFFF, 1);
+        // indexed put: `mcrr p0, #8, val, index, c0`
+        cpu.regs.r[6] = 0x0000_0003; // value
+        cpu.regs.r[7] = 1; // index: hi
+        gpioc_mcrr(&mut cpu, &mut bus, 8, 6, 7, 0);
+        assert_eq!(bus.sio.gpio_hi_out & 0xFFFF, 3);
     }
 
     #[test]
-    fn test_cp0_lo_out_set_clr_xor() {
-        let mut cpu = CortexM33::for_test(0);
-        let mut bus = Bus::default();
-        enable_cp(&mut cpu, 0);
-
-        bus.sio.gpio_out = 0x0000_F000;
-
-        // set 0x0F00: opc1=0, CRn=0, CRm=0, op2=1.
-        cpu.regs.r[1] = 0x0F00;
-        let (hw0, hw1) = encode_mcr_full(0, 0, 0, 1, 1, 0);
+    fn test_cp0_reads() {
+        let (mut cpu, mut bus) = gpioc_env();
+        bus.sio.gpio_out = 0x0123_4567;
+        bus.sio.gpio_oe = 0x0000_00FF;
+        bus.sio.gpio_hi_out = 0x0000_0042;
+        let (hw0, hw1) = encode_mrc_full(0, 0, 0, 3, 0, 0); // gpioc_lo_out_get
         cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(bus.sio.gpio_out, 0xFF00);
-
-        // clr 0x00F0 (nothing to clear) — gpio_out unchanged. op2=2.
-        cpu.regs.r[1] = 0x00F0;
-        let (hw0, hw1) = encode_mcr_full(0, 0, 0, 1, 2, 0);
+        assert_eq!(cpu.regs.r[3], 0x0123_4567);
+        let (hw0, hw1) = encode_mrc_full(0, 0, 0, 3, 0, 4); // gpioc_lo_oe_get
         cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(bus.sio.gpio_out, 0xFF00);
-
-        // xor 0xF000 — flips high bits. op2=3.
-        cpu.regs.r[1] = 0xF000;
-        let (hw0, hw1) = encode_mcr_full(0, 0, 0, 1, 3, 0);
+        assert_eq!(cpu.regs.r[3], 0xFF);
+        // gpioc_hilo_out_get: mrrc p0, #0, r1, r2, c0
+        let hw0: u16 = 0xEC52;
+        let hw1: u16 = (1 << 12) | 0;
         cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(bus.sio.gpio_out, 0x0F00);
+        assert_eq!(cpu.regs.r[1], 0x0123_4567);
+        assert_eq!(cpu.regs.r[2], 0x42);
     }
 
-    #[test]
-    fn test_cp0_lo_oe_bulk() {
-        let mut cpu = CortexM33::for_test(0);
-        let mut bus = Bus::default();
-        enable_cp(&mut cpu, 0);
-
-        cpu.regs.r[0] = 0xDEAD_BEEF;
-        // HLD §C.1: lo_oe_put = MCR CP0, opc1=1 (OE bank), CRn=0, CRm=0, op2=0.
-        let (hw0, hw1) = encode_mcr_full(0, 1, 0, 0, 0, 0);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(bus.sio.gpio_oe, 0xDEAD_BEEF & 0x3FFF_FFFF);
-
-        let (hw0, hw1) = encode_mrc_full(0, 1, 0, 1, 0, 0);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.regs.r[1], 0xDEAD_BEEF & 0x3FFF_FFFF);
-    }
-
-    // --- Input reads ---
-
-    #[test]
-    fn test_cp0_lo_in_get() {
-        let mut cpu = CortexM33::for_test(0);
-        let mut bus = Bus::default();
-        enable_cp(&mut cpu, 0);
-
-        bus.gpio_in.store(0xA5A5_A5A5, Ordering::Relaxed);
-        // opc1=2 (IN bank), CRn=0, CRm=0 -> lo_in_get, MRC into r8.
-        let (hw0, hw1) = encode_mrc_full(0, 2, 0, 8, 0, 0);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.regs.r[8], 0xA5A5_A5A5 & 0x3FFF_FFFF);
-    }
-
-    #[test]
-    fn test_cp0_bit_in_get() {
-        let mut cpu = CortexM33::for_test(0);
-        let mut bus = Bus::default();
-        enable_cp(&mut cpu, 0);
-
-        bus.gpio_in.store(0xA5A5_A5A5, Ordering::Relaxed);
-        // 0xA5 = 1010 0101: bit 2 = 1, bit 3 = 0, bit 5 = 1.
-        // Pin 0 is unreachable per-bit under the HLD encoding (CRn=0,CRm=0
-        // is the bulk slot), so exercise pins 2 and 3 instead.
-        let (crn, crm) = pin_split(2);
-        let (hw0, hw1) = encode_mrc_full(0, 2, crn, 9, 0, crm);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.regs.r[9], 1);
-
-        let (crn, crm) = pin_split(3);
-        let (hw0, hw1) = encode_mrc_full(0, 2, crn, 10, 0, crm);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.regs.r[10], 0);
-    }
-
-    // --- Pin >= 30 masking ---
-
-    #[test]
-    fn test_cp0_bit_set_pin_30_masked() {
-        let mut cpu = CortexM33::for_test(0);
-        let mut bus = Bus::default();
-        enable_cp(&mut cpu, 0);
-
-        // Pin 30 is out of range on RP2354A (30 pins: 0..29). Write must be masked.
-        let pin = 30u8;
-        let (crn, crm) = pin_split(pin);
-        let before = bus.sio.gpio_out;
-        let (hw0, hw1) = encode_mcr_full(0, 0, crn, 0, 5, crm);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(bus.sio.gpio_out, before);
-
-        // Read pin 30 -> returns 0 regardless of underlying bit.
-        bus.sio.gpio_out = 0xFFFF_FFFF;
-        let (hw0, hw1) = encode_mrc_full(0, 0, crn, 11, 0, crm);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.regs.r[11], 0);
-    }
-
-    #[test]
-    fn test_cp0_lo_out_put_masks_upper_bits() {
-        let mut cpu = CortexM33::for_test(0);
-        let mut bus = Bus::default();
-        enable_cp(&mut cpu, 0);
-
-        // Write a value with bits [31:30] set; expect them masked to 0.
-        // HLD §C.1: lo_out_put = MCR CP0, opc1=0, CRn=0, CRm=0, op2=0.
-        cpu.regs.r[0] = 0xFFFF_FFFF;
-        let (hw0, hw1) = encode_mcr_full(0, 0, 0, 0, 0, 0);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(bus.sio.gpio_out, 0x3FFF_FFFF);
-    }
-
-    // --- Discrimination: CP0 and SIO MMIO observe the same state ---
-
+    /// The CP0 path and the memory-mapped SIO path are the same registers.
     #[test]
     fn test_cp0_write_observed_via_mmio() {
-        let mut cpu = CortexM33::for_test(0);
-        let mut bus = Bus::default();
-        enable_cp(&mut cpu, 0);
-
-        // Set pin 12 via CP0.
-        let pin = 12u8;
-        let (crn, crm) = pin_split(pin);
-        let (hw0, hw1) = encode_mcr_full(0, 0, crn, 0, 5, crm);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-
-        // Read GPIO_OUT through the SIO MMIO path at 0xD000_0010.
-        let mmio_val = bus.read32(0xD000_0010, 0);
-        assert_eq!(mmio_val, 1 << pin);
-
-        // Conversely: write via MMIO GPIO_OUT_SET (0xD000_0018) and read via CP0.
-        bus.write32(0xD000_0018, 1 << 20, 0);
-        let (crn, crm) = pin_split(20);
-        let (hw0, hw1) = encode_mrc_full(0, 0, crn, 0, 0, crm);
-        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(cpu.regs.r[0], 1);
+        let (mut cpu, mut bus) = gpioc_env();
+        cpu.regs.r[0] = 7;
+        gpioc_mcr(&mut cpu, &mut bus, 6, 0, 0);
+        assert_eq!(bus.read32(0xD000_0010, 0), 1 << 7);
     }
 
-    // --- CPACR disabled -> UsageFault ---
+    #[test]
+    fn test_cp0_cdp_and_unknown_are_nops() {
+        let (mut cpu, mut bus) = gpioc_env();
+        cpu.regs.r[1] = 0xFFFF_FFFF;
+        // CDP form
+        assert_eq!(cpu.thumb32_coprocessor(0xEE00, 0x0000, &mut bus), 1);
+        // MCR with CRm = 8 (IN is read-only)
+        gpioc_mcr(&mut cpu, &mut bus, 0, 1, 8);
+        // MCR with nonzero CRn
+        let (hw0, hw1) = encode_mcr_full(0, 0, 3, 1, 0, 0);
+        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
+        assert_eq!(bus.sio.gpio_out, 0);
+        assert!(cpu.pending_fault.is_none());
+    }
 
     #[test]
     fn test_cp0_cpacr_disabled_faults() {
         let mut cpu = CortexM33::for_test(0);
         let mut bus = Bus::default();
-        // CPACR defaults to 0 — CP0 disabled.
-
-        // Encode `bit_out_set(pin=5)`: opc1=0, CRn=0, CRm=5, op2=5, MCR.
-        let (hw0, hw1) = encode_mcr_full(0, 0, 0, 0, 5, 5);
+        let (hw0, hw1) = encode_mrc_full(0, 0, 0, 3, 0, 0);
         cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-
         assert!(matches!(cpu.pending_fault, Some(Fault::UsageFault)));
-        // Devil's-advocate follow-up: confirm the write was suppressed, not just
-        // that a fault was raised. gpio_out must remain zero.
-        assert_eq!(bus.sio.gpio_out, 0);
-    }
-
-    // --- HLD §C.1 compliance lock-in ---
-
-    /// Regression guard for the encoding-bug fix (HLD §C.1 / SDK compliance).
-    ///
-    /// `gpioc_lo_out_get()` is `MRC CP0, opc1=0, CRn=0, CRm=0, op2=0` — the
-    /// same opc1 as `gpioc_bit_out_get(pin)`. A prior implementation routed
-    /// opc1=0 unconditionally through the per-bit path, which would make
-    /// real-SDK firmware silently read only pin 0 of the bank. This test
-    /// seeds a multi-bit pattern and asserts the read returns the full
-    /// 30-bit bank, locking out the regression.
-    #[test]
-    fn test_cp0_hld_lo_out_get_reads_full_bank() {
-        let mut cpu = CortexM33::for_test(0);
-        let mut bus = Bus::default();
-        enable_cp(&mut cpu, 0);
-
-        // Set a pattern with bit 0 = 0 and other bits = 1 — catches a
-        // per-bit-pin-0 regression (which would read 0, not 0x3FFF_FFFE).
-        let pattern: u32 = 0x3FFF_FFFE;
-        bus.sio.gpio_out = pattern;
-
-        // HLD §C.1: gpioc_lo_out_get = MRC CP0, opc1=0, CRn=0, CRm=0, op2=0.
-        let (hw0, hw1) = encode_mrc_full(0, 0, 0, 7, 0, 0);
-        let cycles = cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-
-        assert_eq!(cycles, 1);
-        assert_eq!(
-            cpu.regs.r[7], pattern,
-            "lo_out_get (opc1=0, CRn=0, CRm=0) must read the full 30-bit bank"
-        );
-        assert!(cpu.pending_fault.is_none());
     }
 
     // ============================================================
@@ -1332,7 +1060,7 @@ mod tests {
     #[test]
     fn test_rcp_btrue_pass() {
         let (mut cpu, mut bus) = rcp_setup();
-        cpu.regs.r[0] = 1;
+        cpu.regs.r[0] = RCP_TRUE;
         let (hw0, hw1) = encode_mcr2_full(7, 2, 0, 0, 0, 0);
         cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
         assert!(cpu.pending_fault.is_none());
@@ -1341,7 +1069,7 @@ mod tests {
     #[test]
     fn test_rcp_btrue_fail_raises_nmi() {
         let (mut cpu, mut bus) = rcp_setup();
-        cpu.regs.r[0] = 0;
+        cpu.regs.r[0] = 1; // a plain C "true" is not an RCP boolean
         let (hw0, hw1) = encode_mcr2_full(7, 2, 0, 0, 0, 0);
         cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
         assert!(matches!(cpu.pending_fault, Some(Fault::Nmi)));
@@ -1350,7 +1078,7 @@ mod tests {
     #[test]
     fn test_rcp_bfalse_pass() {
         let (mut cpu, mut bus) = rcp_setup();
-        cpu.regs.r[3] = 0;
+        cpu.regs.r[3] = RCP_FALSE;
         let (hw0, hw1) = encode_mcr2_full(7, 3, 0, 3, 1, 0);
         cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
         assert!(cpu.pending_fault.is_none());
@@ -1359,7 +1087,7 @@ mod tests {
     #[test]
     fn test_rcp_bfalse_fail_raises_nmi() {
         let (mut cpu, mut bus) = rcp_setup();
-        cpu.regs.r[3] = 1;
+        cpu.regs.r[3] = 0; // a plain C "false" is not an RCP boolean
         let (hw0, hw1) = encode_mcr2_full(7, 3, 0, 3, 1, 0);
         cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
         assert!(matches!(cpu.pending_fault, Some(Fault::Nmi)));
@@ -1368,18 +1096,18 @@ mod tests {
     // ---------- rcp_bvalid ----------
 
     #[test]
-    fn test_rcp_bvalid_pass_zero() {
+    fn test_rcp_bvalid_pass_false() {
         let (mut cpu, mut bus) = rcp_setup();
-        cpu.regs.r[5] = 0;
+        cpu.regs.r[5] = RCP_FALSE;
         let (hw0, hw1) = encode_mcr2_full(7, 1, 0, 5, 0, 0);
         cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
         assert!(cpu.pending_fault.is_none());
     }
 
     #[test]
-    fn test_rcp_bvalid_pass_one() {
+    fn test_rcp_bvalid_pass_true() {
         let (mut cpu, mut bus) = rcp_setup();
-        cpu.regs.r[5] = 1;
+        cpu.regs.r[5] = RCP_TRUE;
         let (hw0, hw1) = encode_mcr2_full(7, 1, 0, 5, 0, 0);
         cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
         assert!(cpu.pending_fault.is_none());
@@ -1388,7 +1116,7 @@ mod tests {
     #[test]
     fn test_rcp_bvalid_fail_raises_nmi() {
         let (mut cpu, mut bus) = rcp_setup();
-        cpu.regs.r[5] = 2;
+        cpu.regs.r[5] = 1;
         let (hw0, hw1) = encode_mcr2_full(7, 1, 0, 5, 0, 0);
         cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
         assert!(matches!(cpu.pending_fault, Some(Fault::Nmi)));
@@ -1403,21 +1131,21 @@ mod tests {
         let (crn, crm) = split_imm8(0xc0);
         let (hw0, hw1) = encode_mcr2_full(7, 4, crn, 0, 0, crm);
         cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
-        assert_eq!(bus.atomics.rcp_count_load(), 0xc0);
+        assert_eq!(bus.atomics.rcp_count_load(0), 0xc0);
         assert!(cpu.pending_fault.is_none());
 
         // count_check 0xc0 -> pass, increments to 0xc1
         let (hw0, hw1) = encode_mcr2_full(7, 5, crn, 0, 1, crm);
         cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
         assert!(cpu.pending_fault.is_none());
-        assert_eq!(bus.atomics.rcp_count_load(), 0xc1);
+        assert_eq!(bus.atomics.rcp_count_load(0), 0xc1);
 
         // count_check 0xc1 -> pass, increments to 0xc2
         let (crn, crm) = split_imm8(0xc1);
         let (hw0, hw1) = encode_mcr2_full(7, 5, crn, 0, 1, crm);
         cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
         assert!(cpu.pending_fault.is_none());
-        assert_eq!(bus.atomics.rcp_count_load(), 0xc2);
+        assert_eq!(bus.atomics.rcp_count_load(0), 0xc2);
     }
 
     #[test]
@@ -1472,6 +1200,70 @@ mod tests {
         let (hw0, hw1) = encode_mcrr2(7, 7, 3, 2, 0);
         cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
         assert!(matches!(cpu.pending_fault, Some(Fault::Nmi)));
+    }
+
+    // ---------- two-operand boolean / integer assertions ----------
+
+    /// Every MCRR2 assertion from pico-sdk `hardware/rcp.h` with one
+    /// passing and one failing operand pair.
+    #[test]
+    fn test_rcp_two_operand_assertions() {
+        const T: u32 = RCP_TRUE;
+        const F: u32 = RCP_FALSE;
+        // (opc1, crm, a, b, must_pass, name)
+        let cases: &[(u8, u8, u32, u32, bool, &str)] = &[
+            (0, 8, T, F, true, "b2valid"),
+            (0, 8, T, 1, false, "b2valid"),
+            (1, 0, T, T, true, "b2and"),
+            (1, 0, T, F, false, "b2and"),
+            (2, 0, F, T, true, "b2or"),
+            (2, 0, F, F, false, "b2or"),
+            (3, 8, T ^ 0x1234, 0x1234, true, "bxorvalid"),
+            (3, 8, 0x1234, 0x1234, false, "bxorvalid"),
+            (4, 0, T ^ 0x55, 0x55, true, "bxortrue"),
+            (4, 0, F ^ 0x55, 0x55, false, "bxortrue"),
+            (5, 8, F ^ 0x77, 0x77, true, "bxorfalse"),
+            (5, 8, T ^ 0x77, 0x77, false, "bxorfalse"),
+            (6, 8, 42 ^ RCP_INTXOR, 42, true, "ivalid"),
+            (6, 8, 42, 42, false, "ivalid"),
+            (7, 0, 9, 9, true, "iequal"),
+            (7, 0, 9, 8, false, "iequal"),
+        ];
+        for &(opc1, crm, a, b, pass, name) in cases {
+            let (mut cpu, mut bus) = rcp_setup();
+            cpu.regs.r[2] = a;
+            cpu.regs.r[3] = b;
+            let (hw0, hw1) = encode_mcrr2(7, opc1, 3, 2, crm);
+            cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
+            assert_eq!(
+                cpu.pending_fault.is_none(),
+                pass,
+                "{name} a={a:#x} b={b:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rcp_canary_status_to_register() {
+        let (mut cpu, mut bus) = rcp_setup(); // salt valid
+        let (hw0, hw1) = encode_mrc2_full(7, 1, 0, 4, 0, 0);
+        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
+        assert_eq!(cpu.regs.r[4], RCP_TRUE);
+        let mut cpu = CortexM33::for_test(0);
+        let mut bus = Bus::default();
+        enable_cp(&mut cpu, 7);
+        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
+        assert_eq!(cpu.regs.r[4], RCP_FALSE);
+    }
+
+    #[test]
+    fn test_rcp_random_byte_is_a_byte() {
+        let (mut cpu, mut bus) = rcp_setup();
+        cpu.regs.r[6] = 0xFFFF_FFFF;
+        let (hw0, hw1) = encode_mrc2_full(7, 2, 0, 6, 0, 0);
+        cpu.thumb32_coprocessor(hw0, hw1, &mut bus);
+        assert!(cpu.regs.r[6] <= 0xFF);
+        assert!(cpu.pending_fault.is_none());
     }
 
     // ---------- Unimplemented encodings: silent NOP (HLD §8.4) ----------
