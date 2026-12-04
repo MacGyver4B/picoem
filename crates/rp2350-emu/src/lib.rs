@@ -1250,8 +1250,23 @@ impl Emulator {
     pub(crate) fn update_gpio(&mut self) {
         if self.bus.pad_model {
             self.update_gpio_pads();
-            return;
+        } else {
+            self.update_gpio_merge();
         }
+        // Chip selects of attached SPI devices follow their pin level.
+        if self.bus.spi[0].cs_pin().is_some() || self.bus.spi[1].cs_pin().is_some() {
+            let levels = self.pin_levels();
+            for spi in &mut self.bus.spi {
+                if let Some(pin) = spi.cs_pin() {
+                    spi.set_cs_level((levels >> pin) & 1 != 0);
+                }
+            }
+        }
+    }
+
+    /// `update_gpio` without the pad model: SIO and PIO outputs merged
+    /// straight onto the pins (historical behaviour).
+    fn update_gpio_merge(&mut self) {
         let mut out_lo = self.bus.sio.gpio_out & self.bus.sio.gpio_oe;
         let mut out_hi = self.bus.sio.gpio_hi_out & self.bus.sio.gpio_hi_oe & 0xFFFF; // GPIO 32..47 only
         for pio in &self.bus.pio {
@@ -1423,6 +1438,33 @@ impl Emulator {
         } else {
             self.bus.memory.peek32(addr)
         }
+    }
+
+    /// Attach an off-chip SPI device to SPI0 (`index` 0) or SPI1 (`index`
+    /// 1) with its chip select on GPIO `cs_pin` (active low, usually
+    /// driven by firmware as a plain GPIO; the device is selected while
+    /// the pin level is low — with `pad_model(true)` the pad level).
+    /// Every frame the PL022 shifts out, CPU- or DMA-fed, at the
+    /// programmed baud rate goes to the device while it is selected; see
+    /// [`peripherals::spi::SpiDevice`] and `picoem_devices::SdCard`.
+    /// Returns the previously attached device. Serial only.
+    pub fn spi_attach_device(
+        &mut self,
+        index: usize,
+        cs_pin: u8,
+        device: Box<dyn peripherals::spi::SpiDevice>,
+    ) -> Option<Box<dyn peripherals::spi::SpiDevice>> {
+        self.assert_not_placeholder();
+        self.bus.spi[index & 1].attach_device(cs_pin, device)
+    }
+
+    /// Detach the SPI device from SPI0/SPI1 (deselecting it).
+    pub fn spi_detach_device(
+        &mut self,
+        index: usize,
+    ) -> Option<Box<dyn peripherals::spi::SpiDevice>> {
+        self.assert_not_placeholder();
+        self.bus.spi[index & 1].detach_device()
     }
 
     /// Attach an off-chip I2C target model to I2C0 (`index` 0) or I2C1

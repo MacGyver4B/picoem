@@ -2,8 +2,10 @@
 //!
 //! This crate holds external (board-level) devices that compose with the
 //! chip emulators (`rp2040_emu`, `rp2350_emu`) but are not part of the chips
-//! themselves. Each device is a concrete struct with its own API — no
-//! trait polymorphism.
+//! themselves. Most devices are concrete structs with their own API; the
+//! SD card implements `picoem_common::spi::SpiDevice` so it can be
+//! attached to a chip's SPI block, and reads its blocks through
+//! [`sd::BlockDevice`].
 //!
 //! Devices fall into two categories:
 //!
@@ -17,7 +19,9 @@
 pub mod i2s_capture;
 pub mod lcd;
 pub mod psram;
+pub mod sd;
 
 pub use i2s_capture::I2sCapture;
 pub use lcd::{LcdDecoder, LcdState};
 pub use psram::Psram;
+pub use sd::{BlockDevice, FileBlocks, MemBlocks, SdCard, SdKind};

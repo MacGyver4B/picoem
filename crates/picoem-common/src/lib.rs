@@ -12,6 +12,7 @@ pub mod fifo;
 pub mod memory;
 pub mod pacer;
 pub mod pio;
+pub mod spi;
 // Thread-coordination primitives (Dual-execution HLD V1 §6.4 step 1).
 // Worker affinity helpers are OS-gated inside `threaded::worker`, but
 // the queue/barrier primitives are portable and remain available for

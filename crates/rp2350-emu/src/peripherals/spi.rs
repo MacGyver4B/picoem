@@ -16,6 +16,15 @@
 //! silicon's shift-register timing. With `SSPCPSR=0` (clock stopped),
 //! no transfer occurs and the word stays in the TX FIFO.
 //!
+//! # Attached device (`Emulator::spi_attach_device`)
+//!
+//! Outside loopback every frame shifted out (one per word-time, whether
+//! `SSPDR` is written by the CPU or by DMA) also shifts a frame in: from
+//! the attached [`SpiDevice`] while its chip-select pin is low, otherwise
+//! all ones (MISO idle high). A full RX FIFO drops the frame and raises
+//! RORRIS, as on the PL022. The chip-select pin is a plain GPIO watched by
+//! `Emulator::update_gpio`, which calls [`SpiRegs::set_cs_level`].
+//!
 //! # Register map (offsets relative to `SPI0_BASE`)
 //!
 //! | Offset  | Name       | Access | Notes                                |
@@ -37,6 +46,7 @@ use picoem_common::clocks::ClockTree;
 
 use crate::dreq::{DREQ_SPI0_RX, DREQ_SPI0_TX};
 use crate::irq::IRQ_SPI0_IRQ;
+pub use picoem_common::spi::SpiDevice;
 
 /// SPI0 base (RP2350 datasheet §12.2).
 pub const SPI0_BASE: u32 = 0x4008_0000;
@@ -112,6 +122,11 @@ pub struct SpiRegs {
     nvic_irq: u32,
     dreq_tx: u8,
     dreq_rx: u8,
+    /// Attached off-chip device and its chip-select pin.
+    device: Option<Box<dyn SpiDevice>>,
+    cs_pin: u8,
+    /// Device currently selected (CS pin low).
+    selected: bool,
 }
 
 impl SpiRegs {
@@ -132,14 +147,68 @@ impl SpiRegs {
             nvic_irq,
             dreq_tx,
             dreq_rx,
+            device: None,
+            cs_pin: 0,
+            selected: false,
         }
     }
 
+    /// Registers to power-on state; an attached device stays attached
+    /// (it is board wiring) and is deselected.
     pub fn reset(&mut self) {
         let irq = self.nvic_irq;
         let dtx = self.dreq_tx;
         let drx = self.dreq_rx;
+        let device = self.device.take();
+        let cs_pin = self.cs_pin;
         *self = Self::new(irq, dtx, drx);
+        self.cs_pin = cs_pin;
+        self.device = device;
+        if let Some(d) = self.device.as_mut() {
+            d.select(false);
+        }
+    }
+
+    /// Attach `device` with chip select on GPIO `cs_pin`; returns the
+    /// previously attached one.
+    pub fn attach_device(
+        &mut self,
+        cs_pin: u8,
+        device: Box<dyn SpiDevice>,
+    ) -> Option<Box<dyn SpiDevice>> {
+        self.cs_pin = cs_pin;
+        self.selected = false;
+        self.device.replace(device)
+    }
+
+    /// Detach the device (deselecting it first).
+    pub fn detach_device(&mut self) -> Option<Box<dyn SpiDevice>> {
+        let mut d = self.device.take();
+        if let Some(dev) = d.as_mut() {
+            if self.selected {
+                dev.select(false);
+            }
+        }
+        self.selected = false;
+        d
+    }
+
+    /// Chip-select pin of the attached device, if any.
+    #[inline]
+    pub fn cs_pin(&self) -> Option<u8> {
+        self.device.as_ref().map(|_| self.cs_pin)
+    }
+
+    /// Pin level of the chip select (`true` = high = deselected).
+    #[inline]
+    pub fn set_cs_level(&mut self, high: bool) {
+        let sel = !high;
+        if sel != self.selected {
+            self.selected = sel;
+            if let Some(d) = self.device.as_mut() {
+                d.select(sel);
+            }
+        }
     }
 
     /// DREQ index for TX FIFO (consumed by the DMA matrix).
@@ -380,14 +449,27 @@ impl SpiRegs {
         }
         let spw = self.sysclks_per_word(clock_tree);
         self.tx_cycle_accum = self.tx_cycle_accum.saturating_add(cycles as u64);
+        let mask = self.frame_data_mask();
+        let bits = ((self.cr0 & 0xF).max(3) + 1) as u8;
         while self.tx_cycle_accum >= spw && !self.tx_fifo.is_empty() {
             self.tx_cycle_accum -= spw;
             let word = self.tx_fifo.pop_front().unwrap_or(0);
             // In loopback mode the PL022 shift register ties TX out
             // back to RX in -- the popped word appears in the RX FIFO
             // after one word-time, matching silicon's baud-timed path.
-            if self.is_loopback() && self.rx_fifo.len() < SSP_FIFO_DEPTH {
-                self.rx_fifo.push_back(word);
+            // Otherwise the frame shifted in comes from MISO.
+            let rx = if self.is_loopback() {
+                word
+            } else {
+                match self.device.as_mut() {
+                    Some(d) if self.selected => d.transfer(word as u16, bits) as u32 & mask,
+                    _ => mask,
+                }
+            };
+            if self.rx_fifo.len() < SSP_FIFO_DEPTH {
+                self.rx_fifo.push_back(rx);
+            } else {
+                self.ris |= SSP_INT_ROR;
             }
         }
         self.refresh_tx_rx_interrupts();

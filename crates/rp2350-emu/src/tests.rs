@@ -32758,9 +32758,10 @@ mod stage6_periph_long_tail {
             assert_eq!(s.read32(SSPRIS) & SSP_INT_RX, 0);
         }
 
-        // Loopback false branch in tick (line 389 if-false branch).
+        // Loopback false branch in tick: as on the PL022 every frame
+        // shifted out shifts one in — without a device MISO idles high.
         #[test]
-        fn tick_without_loopback_does_not_populate_rx() {
+        fn tick_without_loopback_reads_idle_miso() {
             let mut s = s0();
             let mut irqs = 0u64;
             s.write32(SSPCR0, 7, 0, &mut irqs);
@@ -32769,7 +32770,8 @@ mod stage6_periph_long_tail {
             s.write32(SSPCPSR, 2, 0, &mut irqs);
             s.write32(SSPDR, 0xAA, 0, &mut irqs);
             s.tick(1_000, &tree(), &mut irqs);
-            // RX FIFO must remain empty.
+            assert!(s.rx_dreq());
+            assert_eq!(s.read32(SSPDR), 0xFF, "8-bit frame of ones");
             assert!(!s.rx_dreq());
         }
     }

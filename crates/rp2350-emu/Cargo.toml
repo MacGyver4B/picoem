@@ -75,6 +75,8 @@ sha2 = { version = "0.10", features = ["compress"] }
 [dev-dependencies]
 picoem-common = { path = "../picoem-common", features = ["test-hooks"] }
 tracing-subscriber = { workspace = true }
+# SD card model for tests/spi_sd.rs
+picoem-devices = { path = "../picoem-devices" }
 
 # Dual-execution HLD V1 Stage 1b review (REQUIRED #2): the
 # `execution_model` integration test exercises `Emulator::

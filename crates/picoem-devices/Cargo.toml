@@ -16,4 +16,5 @@ categories = ["emulators", "embedded", "hardware-support"]
 workspace = true
 
 [dependencies]
+picoem-common = { version = "0.2", path = "../picoem-common" }
 tracing = { workspace = true }

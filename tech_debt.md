@@ -37,6 +37,30 @@ Still open, none of them needed by the test image:
    seeded pass (silicon faults); `rcp_random_byte` is a xorshift, not the
    delay PRNG; no random delays.
 
+## SPI devices and SD card — remaining gaps (2026-12-04, rp2350b-fixes)
+
+`Emulator::spi_attach_device(index, cs_pin, device)` hangs a
+`picoem_common::spi::SpiDevice` on SPI0/SPI1; every frame the PL022
+shifts (CPU or DMA) goes to it while its CS pin is low, otherwise MISO
+reads all ones (the PL022 now always fills RX outside loopback, with
+RORRIS on overflow). `picoem_devices::SdCard` (SPI mode, SDHC / SDSC v2 /
+SD v1, blocks via `BlockDevice`) is tested with `roms/rp2350/sdk_spi_sd`
+(`tests/spi_sd.rs`, CPU and DMA, both addressing modes, with and without
+the pad model).
+
+Still open:
+
+1. **Frame format**: CPOL/CPHA, TI and Microwire formats and slave mode
+   are not modelled; frames reach the device as values (16-bit frames as
+   two bytes in `SdCard`). SPI data bypasses the pads (no pin model for
+   SPI even with `pad_model`; SCK/MOSI/MISO FUNCSEL is not checked).
+2. **DREQ** ignores `SSPDMACR.TXDMAE/RXDMAE`.
+3. **CS watching** runs in `update_gpio` (every step); the threaded
+   runtime never selects a device.
+4. **SdCard**: no erase (CMD32/33/38), CMD6 switch, ACMD22, write
+   multi-block pre-erase; fixed timing (1 fill byte Ncr/Nac, 2 busy bytes,
+   ACMD41 ready on the 2nd poll); CMD16 accepts only 512.
+
 ## GPIO pad model — remaining gaps (2026-12-04, rp2350b-fixes)
 
 `EmulatorBuilder::pad_model(true)` (`peripherals/pad_model.rs`) routes
